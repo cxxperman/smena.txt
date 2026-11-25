@@ -476,6 +476,29 @@ namespace DevTxt.Smena
             Prefs.Reset();
             Check((string)keyList[0].ToData()["keys"] == "Alt+Tab" && keyList[0].ToData()["on"] is bool, "a key goes to the hub as id, label, keys, on");
 
+            // Меню верхней полосы dock.txt (smena.menu) и «Все окна» (switcher.show)
+            var menu = AppHub.Menu();
+            var menuItems = menu["items"] as object[];
+            var menuProcs = menu["processes"] as object[];
+            Check(menuProcs != null && menuProcs.Length == 1 && menuProcs[0] as string == "Smena", "smena.menu is shown for the Smena process");
+            Check(menuItems != null && menuItems.Length >= 1 && menuItems.Length <= AppHub.MaxMenu && (menuItems[0] as Dictionary<string, object>)["key"] as string == "show" && (menuItems[0] as Dictionary<string, object>)["label"] as string == "Открыть", "smena.menu: «Открыть» first, no more than eight items");
+            bool noClose = true;
+            foreach (object o in menuItems) { var mi = o as Dictionary<string, object>; if (mi["key"] as string == "quit" || mi["label"] as string == "Закрыть") noClose = false; }
+            Check(noClose && menuItems.Length == AppHub.Tray().Count, "smena.menu carries the tray items and no «Закрыть»");
+            int sentBefore = AppHub.MenuSent;
+            AppHub.Command(AppHub.MenuRun, HubLink.Msg("key", "pause"), "dock");
+            Check(Prefs.Paused && AppHub.MenuSent == sentBefore + 1 && (bool)((AppHub.Menu()["items"] as object[])[1] as Dictionary<string, object>)["check"], "menu.run «pause» pauses like tray.run and the menu is sent again with the check");
+            AppHub.Command(AppHub.MenuRun, HubLink.Msg("key", "pause"), "dock");
+            Check(!Prefs.Paused && AppHub.MenuSent == sentBefore + 2, "…and again resumes");
+            Check(Throws(delegate { AppHub.Command(AppHub.MenuRun, HubLink.Msg("key", "exit"), "dock"); }) && Throws(delegate { AppHub.Command(AppHub.MenuRun, null, "dock"); }) && AppHub.MenuSent == sentBefore + 2, "menu.run with an unknown or missing key is refused");
+            Func<bool> showWas = AppHub.Show;
+            int shows = 0;
+            AppHub.Show = delegate { shows++; return true; };
+            object showAnswer = AppHub.Command(AppHub.SwitcherShow, null, "dock");
+            Check(shows == 1 && showAnswer == null, "switcher.show opens the switcher and answers null");
+            AppHub.Show = showWas;
+            Check(Throws(delegate { AppHub.Command("nope", null, "dock"); }), "an unknown command is refused, not taken for settings.set");
+
             // Семья на клиенте без хаба: своё остаётся своим, tray.run попадает в пункты трея, свой значок не прячется
             var fl = new HubLink(Program.Id, Program.Name, Program.VersionText, 9);
             fl.Topics = new string[] { "hub.theme" };

@@ -24,6 +24,8 @@ namespace DevTxt.Smena
         static Family family;
         static Dispatcher ui;
         static int published;
+        static int menus;                           // сколько раз smena.menu отправлялось после menu.run (для проверок)
+        public static int MenuSent { get { return menus; } }
 
         public static bool FlipAvailable = true;    // есть ли на этом компьютере объёмные виды (Windows.Graphics.Capture); ставит Program
         public static Func<bool> Show;              // показать переключатель: команда «show» без страницы; true — показан
@@ -81,6 +83,39 @@ namespace DevTxt.Smena
                 new TrayItem("show", "Открыть", null, delegate { OnUi(delegate { if (Open != null) Open(); }); }),
                 new TrayItem("pause", "Приостановить", Prefs.Paused, delegate { OnUi(delegate { Prefs.SetPaused(!Prefs.Paused); }); })
             };
+        }
+
+        // Раздел smena.txt в меню верхней полосы dock.txt (smena.menu): те же пункты, что в трее core.txt, «Открыть» первым.
+        // Показывается, когда впереди окно самой smena.txt. Пунктов не больше MaxMenu; общих («Закрыть») здесь нет.
+        public const string MenuTopic = Program.Id + ".menu", MenuRun = "menu.run", SwitcherShow = "switcher.show";
+        public const int MaxMenu = 8;
+
+        public static Dictionary<string, object> Menu()
+        {
+            List<TrayItem> tray = Tray();
+            var items = new List<object>();
+            foreach (TrayItem t in tray) if (items.Count < MaxMenu) items.Add(t.ToData());
+            return HubLink.Msg("processes", new object[] { Program.Name }, "items", items.ToArray());
+        }
+
+        // Пункт меню верхней полосы — тем же кодом, что пункт трея; после — smena.menu заново, даже если ничего не изменилось
+        public static void RunMenu(Dictionary<string, object> args)
+        {
+            object key = null;
+            if (args != null) args.TryGetValue("key", out key);
+            TrayItem found = null;
+            foreach (TrayItem t in Tray()) if (t.Key == key as string) found = t;
+            if (found == null) throw new Exception("такого пункта нет");
+            if (!found.Enabled) throw new Exception("пункт сейчас недоступен");
+            try { found.Run(); }
+            finally { menus++; if (link != null) link.State(MenuTopic, Menu()); }
+        }
+
+        // «Все окна» из меню «Окно» верхней полосы: переключатель, как по своей клавише. В стороне (идёт игра) — ничего
+        public static void ShowSwitcher()
+        {
+            if (Aside.On) return;
+            if (Show != null) Show();
         }
 
         // Сочетания для общей страницы «Клавиши» в core.txt. Работают, пока замена Alt+Tab включена, не приостановлена и
@@ -164,7 +199,7 @@ namespace DevTxt.Smena
             ui = dispatcher;
             link = new HubLink(Program.Id, Program.Name, Program.VersionText, TestPort > 0 ? TestPort : HubLink.DefaultPort);
             link.Topics = new string[] { "hub.theme" };
-            link.Commands = new string[] { "settings.set", "show" };
+            link.Commands = new string[] { "settings.set", "show", SwitcherShow, MenuRun };
             link.OnCommand = Command;
             link.OnState = delegate(string topic, object data, string from)
             {
@@ -196,6 +231,7 @@ namespace DevTxt.Smena
             if (link != null) link.State(Topic, Settings());
             // Галочка «Приостановить» и включённость клавиш зависят от тех же настроек; одинаковое Family второй раз не шлёт
             if (family != null) { family.SetTray(Tray()); family.SetKeys(Keys()); }
+            if (link != null) link.State(MenuTopic, Menu());   // галочка «Приостановить» — та же
         }
 
         // Просьба к core.txt показать своё окно; page — какую страницу (SettingsPage — настройки smena.txt)
@@ -231,12 +267,16 @@ namespace DevTxt.Smena
         public static bool CoreGame { get { return family != null && family.Game; } }
 
         // Приходит в фоновом потоке
-        static object Command(string name, Dictionary<string, object> args, string from)
+        public static object Command(string name, Dictionary<string, object> args, string from)
         {
             object result = null;
             OnUi(delegate
             {
                 if (name == "show") { result = ShowCommand(args); return; }
+                if (name == SwitcherShow) { ShowSwitcher(); return; }   // ответ — null
+                if (name == MenuRun) { RunMenu(args); return; }
+                if (name != "settings.set") throw new Exception("такой команды нет");
+                if (args == null) args = new Dictionary<string, object>();
                 object key, value;
                 args.TryGetValue("key", out key);
                 args.TryGetValue("value", out value);
