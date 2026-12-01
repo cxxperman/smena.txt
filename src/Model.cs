@@ -186,6 +186,47 @@ namespace DevTxt.Smena
         // Работают ли сочетания клавиш (для страницы «Клавиши» в core.txt)
         public static bool KeysOn(bool replace, bool paused, bool aside) { return replace && !paused && !aside; }
 
+        // ───────── Мост для мода Windhawk (Bridge.cs, mods/devtxt-smena-alt-tab.wh.cpp) ─────────
+
+        // Окно-приёмник есть, только пока smena.txt готова принять Alt+Tab. Нет окна — мод оставляет родной Alt+Tab:
+        // нажатие, которое мод уже погасил, а мы не приняли, было бы потеряно.
+        public static bool BridgeOn(bool replace, bool paused, bool aside) { return replace && !paused && !aside; }
+
+        public const int BridgeVersion = 1;                                  // версия договора (lParam)
+        public const int ModAlt = 1, ModControl = 2, ModShift = 4, ModWin = 8;   // MOD_* из WM_HOTKEY (wParam)
+
+        // Разбор сообщения моста. true — это Alt+Tab нашей версии договора; shift — назад; other — зажат Ctrl
+        // (такое сочетание KeyMachine, как и у перехватчика, не открывает)
+        public static bool BridgeParse(long w, long l, out bool shift, out bool other)
+        {
+            shift = false; other = false;
+            if (l != BridgeVersion) return false;
+            if ((w & ModAlt) == 0 || (w & ModWin) != 0) return false;
+            shift = (w & ModShift) != 0;
+            other = (w & ModControl) != 0;
+            return true;
+        }
+
+        // Страховка от двойной обработки. Когда перехватчик глотает Tab, WM_HOTKEY до Explorer не доходит, и мод
+        // ничего не шлёт; но если сообщение моста всё же пришло почти сразу после Tab, который перехватчик уже
+        // обработал, — это то же нажатие. 100 мс: сообщение моста идёт за единицы мс, а повтор Tab при удержании
+        // начинается не раньше чем через 250 мс (задержка автоповтора Windows), так что настоящее второе нажатие
+        // сюда не попадает. hookTabAt — когда перехватчик в последний раз обработал Tab при зажатом Alt (-1 — никогда).
+        public const double BridgeEchoMs = 100;
+        public static bool BridgeEcho(double hookTabAt, double now)
+        {
+            return hookTabAt >= 0 && now >= hookTabAt && now - hookTabAt < BridgeEchoMs;
+        }
+
+        // Глотать ли перехватчику Tab, открывающий показ при зажатом Alt. Мод на месте, окно-приёмник есть и мод
+        // не подводил — Tab пропускается дальше: Windows отдаёт его Explorer, мод пересылает, показ открывается
+        // сообщением моста. Так Alt+Tab всегда идёт одним путём, и тогда, когда перехватчик нажатия не видит.
+        // Alt+` (окна того же приложения) — не системное сочетание, его мод не получает: перехватчик открывает сам.
+        public static bool PassToMod(bool modPresent, bool bridgeUp, bool trusted, bool grave)
+        {
+            return modPresent && bridgeUp && trusted && !grave;
+        }
+
         // Строка о том, почему smena.txt в стороне, — для окна «О программе», подсказки в трее и ответа на «show»
         public static string AsideText(AsideReason r)
         {
@@ -466,7 +507,79 @@ namespace DevTxt.Smena
         }
     }
 
-    enum KeyAction { None, Open, OpenBack, OpenSame, Next, Prev, Left, Right, Up, Down, Commit, Cancel, Close }
+    // Defer — открывающий Tab пропущен дальше в расчёте на мод Windhawk (Logic.PassToMod): показ откроет сообщение моста
+    enum KeyAction { None, Open, OpenBack, OpenSame, Next, Prev, Left, Right, Up, Down, Commit, Cancel, Close, Defer }
+
+    // Доверие к моду Windhawk. Перехватчик пропустил открывающий Tab, рассчитывая на мод (Passed), — сообщение моста
+    // должно прийти за WaitMs. Не пришло — мод считается неработающим до следующего сообщения моста (Arrived) или
+    // до перезапуска: перехватчик снова глотает Tab и открывает сам. Пропущенное так нажатие один раз откроет
+    // системный переключатель. Зовётся из потока перехватчика (Passed) и из потока окна — поэтому под замком.
+    class ModTrust
+    {
+        // Сообщение моста идёт за единицы мс: Explorer получает WM_HOTKEY сразу, мод пересылает его одним PostMessage.
+        // 300 мс — с запасом на занятый Explorer и на поток окна, но короче, чем человек ждёт, прежде чем нажать ещё раз.
+        public const double WaitMs = 300;
+
+        readonly object gate = new object();
+        bool lost;
+        double passedAt = -1;
+
+        public bool Trusted { get { lock (gate) return !lost; } }
+
+        // Ждём сообщения моста за пропущенный Tab
+        public bool Pending { get { lock (gate) return passedAt >= 0; } }
+
+        // Перехватчик пропустил открывающий Tab в момент now. Срок считается от первого пропуска без ответа.
+        public void Passed(double now) { lock (gate) if (passedAt < 0) passedAt = now; }
+
+        // Сообщение моста пришло: мод работает. true — до этого доверие было снято.
+        public bool Arrived()
+        {
+            lock (gate) { passedAt = -1; bool was = lost; lost = false; return was; }
+        }
+
+        // Проверка в момент now. true — доверие снято только что (для одной строки в журнал).
+        public bool Check(double now)
+        {
+            lock (gate)
+            {
+                if (passedAt < 0 || now - passedAt < WaitMs) return false;
+                passedAt = -1;
+                if (lost) return false;
+                lost = true;
+                return true;
+            }
+        }
+    }
+
+    // Когда считать Alt отпущенным в показе, который открыл мост (по GetAsyncKeyState, опросом). Нужен, когда
+    // перехватчик отпускания не видит: впереди окно администратора или перехватчика нет совсем.
+    // Опрос не верит «Alt отпущен», пока не взведён: окно переключателя стало передним (ourFront) или прошло ArmMs.
+    // Пока впереди окно с правами администратора, состояние клавиш, которое видит наш процесс, может быть неполным —
+    // мгновенно закрыть показ из-за этого нельзя. trust — впереди при открытии было обычное окно: тогда взведён сразу.
+    // Взведённый опрос завершает показ, когда Alt отпущен GraceMs подряд: один пропущенный опрос — не отпускание.
+    class AltPoll
+    {
+        public const double GraceMs = 150;
+        public const double ArmMs = 400;   // наше окно так и не стало передним — всё равно верим опросу
+
+        double since = -1, upSince = -1;
+        bool trust;
+
+        public bool Trust { get { return trust; } }
+
+        public void Begin(double now, bool trustKeys) { since = now; upSince = -1; trust = trustKeys; }
+
+        // true — Alt отпущен: показ завершается выбором
+        public bool Tick(double now, bool altDown, bool ourFront)
+        {
+            if (since < 0) return false;
+            bool armed = trust || ourFront || now - since >= ArmMs;
+            if (!armed || altDown) { upSince = -1; return false; }
+            if (upSince < 0) upSince = now;
+            return now - upSince >= GraceMs;
+        }
+    }
 
     // Что значит каждая клавиша. Этот же код вызывает перехватчик клавиатуры (Hook.cs) — и больше он не делает ничего:
     // спросил, передал действие окну, вернул «проглотить или нет».
@@ -482,8 +595,46 @@ namespace DevTxt.Smena
         bool passing;                            // поток окна завис (Pass): все клавиши идут мимо нас, до Resume
         int generation;                          // номер переключения: растёт с каждым новым Alt+Tab и показом командой
 
+        public const int TabScan = 0x0F;
+
         public Func<bool> LeaveAlone = delegate { return false; };   // спрашивается только в момент первого Alt+Tab
         public Func<bool> SameApp = delegate { return true; };       // включено ли Alt+`
+        // Мод Windhawk (Bridge.cs): объявил о себе и окно-приёмник есть. Спрашивается в потоке перехватчика — только
+        // готовые значения, ничего медленного
+        public Func<bool> ModPresent = delegate { return false; }, BridgeUp = delegate { return false; };
+        public readonly ModTrust Trust = new ModTrust();
+
+        // Часы в мс: для страховки от двойной обработки и доверия к моду. В проверках подменяются
+        static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        public static double Ms { get { return clock.Elapsed.TotalMilliseconds; } }
+        public Func<double> Now = delegate { return Ms; };
+
+        bool bridging;          // идёт нажатие от моста, а не от перехватчика
+        double tabAt = -1;      // когда перехватчик в последний раз обработал Tab при зажатом Alt
+
+        // Нажатие пришло сообщением моста: тот же разбор, что у перехватчика для «Tab нажат при зажатом Alt»
+        // (с Shift — назад). false — это эхо Tab, который перехватчик только что обработал сам (Logic.BridgeEcho):
+        // ничего не делаем. Отпускания Tab от моста не будет — поэтому «проглочено» для Tab не запоминается.
+        public bool FromBridge(bool shift, bool other, out KeyAction action, out int gen)
+        {
+            lock (gate)
+            {
+                action = KeyAction.None;
+                gen = generation;
+                if (Logic.BridgeEcho(tabAt, Now())) return false;
+                bridging = true;
+                try { Key(Tab, TabScan, true, true, shift, other, out action, out gen); }
+                finally { bridging = false; eaten[Tab] = false; }
+                return true;
+            }
+        }
+
+        // Перехватчик обработал Tab при зажатом Alt — для страховки от двойной обработки
+        void Stamp(bool tab, bool alt, KeyAction a)
+        {
+            if (bridging || !tab || !alt) return;
+            if (a == KeyAction.Open || a == KeyAction.OpenBack || a == KeyAction.Next || a == KeyAction.Prev) tabAt = Now();
+        }
 
         public bool Active { get { lock (gate) return active; } }
         public bool Sticky { get { lock (gate) return sticky; } }
@@ -560,6 +711,10 @@ namespace DevTxt.Smena
                     else if (vk == Delete) action = KeyAction.Close;
                     else action = Arrow(vk);
                     if (action == KeyAction.Cancel || action == KeyAction.Commit) active = false;
+                    // Шаги во время открытого показа ведёт перехватчик и Tab глотает — один путь, не зависящий от того,
+                    // повторит ли Windows WM_HOTKEY. Если перехватчик нажатия не видит (окно администратора впереди,
+                    // перехватчик снят), Windows отдаёт Tab Explorer, и шаг приходит сообщением моста.
+                    Stamp(tab, alt, action);
                     // Пока переключатель открыт, все клавиши с Alt — наши, даже те, что ничего не значат:
                     // иначе Alt+буква открывает меню в программе под нами
                     eaten[vk] = true;
@@ -570,10 +725,19 @@ namespace DevTxt.Smena
                     if (!alt || other || !(tab || grave)) return false;
                     if (grave && !SameApp()) return false;
                     if (LeaveAlone()) return false;
+                    // Мод на месте: открывающий Tab идёт дальше, к Explorer и моду (Logic.PassToMod). Ждём его сообщения
+                    // не дольше ModTrust.WaitMs — иначе доверие снимается, и следующий Tab глотается здесь
+                    if (!bridging && Logic.PassToMod(ModPresent(), BridgeUp(), Trust.Trusted, grave))
+                    {
+                        Trust.Passed(Now());
+                        action = KeyAction.Defer;
+                        return false;
+                    }
                     active = true;
                     gen = ++generation;
                     action = grave ? KeyAction.OpenSame : shift ? KeyAction.OpenBack : KeyAction.Open;
                 }
+                if (!sticky) Stamp(tab, alt, action);
                 if (action == KeyAction.None) return false;
                 eaten[vk] = true;
                 return true;

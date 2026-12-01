@@ -83,6 +83,12 @@ namespace DevTxt.Smena
         int stale = -1;                     // действия перехватчика с таким номером переключения и раньше — из времени, когда поток окна висел
         bool opening;                       // показ командой собирается: сторож не трогает «открыто командой» у KeyMachine
         public Action Finished;             // переключатель закрылся
+        // Показ, открытый сообщением моста (мод Windhawk, Bridge.cs). Если впереди было окно с правами администратора,
+        // перехватчик клавиш его не видит: панель берёт передний план (мод разрешил), и тогда перехватчик снова видит
+        // Tab и отпускание Alt. Отпускание Alt страхует опрос (altPoll)
+        bool bridging, bridged, takeFront, tookFront;
+        IntPtr frontBefore;
+        readonly AltPoll altPoll = new AltPoll();
         public static int DemoCount = 9;
         public int LastCount;               // сколько окон было в последнем показе
         public bool IsOpen { get { return session.Open; } }
@@ -150,8 +156,15 @@ namespace DevTxt.Smena
             Content = root;
 
             // Если Alt отпустили, а мы этого не увидели (экран блокировки, окно с правами администратора) — не висим, а переключаемся
+            // Показ, открытый мостом (мод Windhawk), — по правилу AltPoll: не раньше, чем опросу можно верить, и только
+            // если Alt отпущен AltPoll.GraceMs подряд. Так этот же опрос — страховка, когда перехватчик отпускания не видит
             altWatch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
-            altWatch.Tick += delegate { if (session.Open && !sticky && !Win.KeyDown(KeyMachine.Alt)) Commit(); };
+            altWatch.Tick += delegate
+            {
+                if (!session.Open || sticky) return;
+                if (bridged) { if (altPoll.Tick(KeyMachine.Ms, Win.KeyDown(KeyMachine.Alt), OurFront())) Commit(); }
+                else if (!Win.KeyDown(KeyMachine.Alt)) Commit();
+            };
 
             // Панель появляется не сразу: быстрый Alt+Tab успевает закончиться раньше и обходится без неё
             revealTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(RevealMs) };
@@ -213,7 +226,9 @@ namespace DevTxt.Smena
             try
             {
                 if (!session.Open || revealed) return;
-                if (!sticky && !Win.KeyDown(KeyMachine.Alt)) Commit(); else Reveal();
+                // Показ от моста, когда впереди окно администратора: опросу Alt ещё нельзя верить — показываем панель
+                // (она возьмёт передний план), а отпускание решит AltPoll
+                if (!sticky && !(bridged && !altPoll.Trust) && !Win.KeyDown(KeyMachine.Alt)) Commit(); else Reveal();
             }
             catch { Abort(); throw; }
         }
@@ -292,6 +307,29 @@ namespace DevTxt.Smena
             catch { Abort(); throw; }
         }
 
+        // Действие KeyMachine, пришедшее сообщением моста (Bridge.cs): то же, что от перехватчика, только показ помечается
+        public void FromBridge(KeyAction a, int g)
+        {
+            bridging = true;
+            try { Handle(a, g); }
+            finally { bridging = false; }
+        }
+
+        bool OurFront()
+        {
+            IntPtr fg = Bridge.Front();
+            return fg != IntPtr.Zero && (fg == hwnd || (flip != null && fg == flip.Hwnd));
+        }
+
+        // Вывести панель вперёд, если показ от моста и впереди окно администратора
+        void TakeFront()
+        {
+            if (!bridged || !takeFront || tookFront) return;
+            IntPtr w = flipping ? flip.Hwnd : hwnd;
+            Win.Style(w, false);
+            tookFront = Bridge.TakeFront(w);
+        }
+
         // В стопке один ряд: вверх и вниз — то же, что предыдущее и следующее окно
         static KeyAction Flat(KeyAction a)
         {
@@ -335,6 +373,16 @@ namespace DevTxt.Smena
             sticky = stay;
             gen = g;
             revealed = false;
+            bridged = bridging && !stay;
+            takeFront = false; tookFront = false; frontBefore = IntPtr.Zero;
+            if (bridged)
+            {
+                // Окно игры не трогаем (права его процесса не спрашиваем); иначе: впереди окно администратора — перехватчик
+                // его клавиш не видит, опросу Alt сразу не верим, панель возьмёт передний план
+                frontBefore = Bridge.Front();
+                takeFront = !demo && !Win.GameAhead() && Win.Elevated(frontBefore);
+                altPoll.Begin(KeyMachine.Ms, !takeFront);
+            }
             firstRow = 0;
             mon = Win.ActiveMonitor();
             viewW = (mon.Right - mon.Left) / scale; viewH = (mon.Bottom - mon.Top) / scale;
@@ -370,7 +418,7 @@ namespace DevTxt.Smena
             if (revealed || !session.Open) return;
             revealed = true;
             Marks.Hit("reveal");
-            if (flipping) { flip.Open(items, session.Selected, mon, sticky, demo); return; }
+            if (flipping) { flip.Open(items, session.Selected, mon, sticky, demo); TakeFront(); return; }
             Build();
             foreach (Card c in cards)
             {
@@ -403,6 +451,7 @@ namespace DevTxt.Smena
             StartTicking();
             uncloakGuard.Start();
             if (sticky) Activate();
+            else TakeFront();
         }
 
         // Первый кадр нового показа готов — открываем окно глазам; панель проявляется (и только: ничего не едет и не растёт)
@@ -434,9 +483,12 @@ namespace DevTxt.Smena
         void Cancel()
         {
             bool was = session.Open;
+            IntPtr back = tookFront ? frontBefore : IntPtr.Zero;
             session.Close();
             if (Machine != null) Machine.End(gen);
             if (was) CloseView(null, true);
+            // Панель брала передний план — отмена возвращает его окну, что было впереди
+            if (back != IntPtr.Zero && !demo && !headless) Win.Activate(back);
         }
 
         // Что-то пошло не так — на экране ничего не оставляем ни при каких условиях
@@ -449,6 +501,7 @@ namespace DevTxt.Smena
         // target — окно, в которое переключились (null — отмена); animate — стопке можно доиграть уход
         void CloseView(WinItem target, bool animate)
         {
+            bridged = false; takeFront = false; tookFront = false;
             altWatch.Stop();
             revealTimer.Stop();
             StopRevealWatch();

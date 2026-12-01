@@ -1217,6 +1217,99 @@ namespace DevTxt.Smena
                 try { Directory.Delete(gdir, true); } catch { }
             }
 
+            // ── Мост для мода Windhawk (Bridge.cs) ──
+            Check(Logic.BridgeOn(true, false, false), "the bridge window exists while Alt+Tab is ours");
+            Check(!Logic.BridgeOn(false, false, false) && !Logic.BridgeOn(true, true, false) && !Logic.BridgeOn(true, false, true), "no bridge window when replacing is off, paused or aside: the mod then keeps the native Alt+Tab");
+            Check(!Bridge.Allowed && !Bridge.Up, "self-test never creates the real bridge window");
+            bool bShift, bOther;
+            Check(Logic.BridgeParse(Logic.ModAlt, 1, out bShift, out bOther) && !bShift && !bOther, "Alt+Tab from the bridge: forward");
+            Check(Logic.BridgeParse(Logic.ModAlt | Logic.ModShift, 1, out bShift, out bOther) && bShift && !bOther, "Alt+Shift+Tab from the bridge: backward");
+            Check(Logic.BridgeParse(Logic.ModAlt | Logic.ModControl, 1, out bShift, out bOther) && bOther, "Ctrl from the bridge is reported as another modifier");
+            Check(!Logic.BridgeParse(Logic.ModAlt, 2, out bShift, out bOther) && !Logic.BridgeParse(Logic.ModAlt, 0, out bShift, out bOther), "another contract version is ignored");
+            Check(!Logic.BridgeParse(Logic.ModShift, 1, out bShift, out bOther) && !Logic.BridgeParse(0, 1, out bShift, out bOther), "no MOD_ALT — ignored");
+            Check(!Logic.BridgeParse(Logic.ModAlt | Logic.ModWin, 1, out bShift, out bOther), "Win+Alt+Tab is not ours");
+            Check(!Logic.BridgeEcho(-1, 50) && Logic.BridgeEcho(1000, 1000) && Logic.BridgeEcho(1000, 1099) && !Logic.BridgeEcho(1000, 1100) && !Logic.BridgeEcho(1000, 900), "a bridge message within " + Logic.BridgeEchoMs + " ms of a Tab the hook handled is the same press");
+            Check(Logic.PassToMod(true, true, true, false), "mod present, bridge up, trusted: the opening Tab goes to the mod");
+            Check(!Logic.PassToMod(false, true, true, false) && !Logic.PassToMod(true, false, true, false) && !Logic.PassToMod(true, true, false, false), "no mod, no bridge window or mod distrusted: the hook swallows Tab itself");
+            Check(!Logic.PassToMod(true, true, true, true), "Alt+` never goes to the mod");
+
+            // Доверие к моду
+            var trust = new ModTrust();
+            Check(trust.Trusted && !trust.Pending && !trust.Check(1000), "the mod is trusted at start");
+            trust.Passed(1000);
+            trust.Passed(1200);
+            Check(trust.Pending && !trust.Check(1000 + ModTrust.WaitMs - 1) && trust.Trusted, "still waiting for the bridge message before " + ModTrust.WaitMs + " ms (counted from the first pass)");
+            Check(trust.Check(1000 + ModTrust.WaitMs) && !trust.Trusted && !trust.Pending, "no bridge message in time: the mod is distrusted, once");
+            trust.Passed(2000);
+            Check(!trust.Check(5000) && !trust.Trusted, "distrust is reported only once");
+            Check(trust.Arrived() && trust.Trusted && !trust.Pending, "a bridge message brings trust back");
+            trust.Passed(6000);
+            Check(!trust.Arrived() && !trust.Check(9000) && trust.Trusted, "a message in time keeps the trust");
+
+            // Когда Alt отпущен (показ от моста)
+            var poll = new AltPoll();
+            Check(!poll.Tick(0, false, false), "the poll does nothing before a bridged show");
+            poll.Begin(0, false);
+            Check(!poll.Tick(40, false, false) && !poll.Tick(300, false, false), "an admin window ahead: Alt reading up means nothing until armed");
+            Check(!poll.Tick(AltPoll.ArmMs, false, false) && poll.Tick(AltPoll.ArmMs + AltPoll.GraceMs, false, false), "armed after " + AltPoll.ArmMs + " ms; Alt up for " + AltPoll.GraceMs + " ms commits");
+            poll.Begin(0, false);
+            Check(!poll.Tick(50, false, true) && !poll.Tick(100, true, true) && !poll.Tick(150, false, true) && !poll.Tick(250, false, true) && poll.Tick(300, false, true), "our window in front arms the poll; Alt down again restarts the grace");
+            poll.Begin(0, true);
+            Check(!poll.Tick(0, false, false) && !poll.Tick(AltPoll.GraceMs - 1, false, false) && poll.Tick(AltPoll.GraceMs, false, false), "an ordinary window ahead: the poll is trusted at once, but still waits the grace");
+            Check(!poll.Tick(1000, true, false), "Alt held — no commit");
+
+            // Нажатия от моста — через тот же KeyMachine, что и у перехватчика
+            double clockMs = 0;
+            var bm = new KeyMachine();
+            bm.Now = delegate { return clockMs; };
+            KeyAction ba;
+            int bg;
+            Check(bm.FromBridge(false, false, out ba, out bg) && ba == KeyAction.Open && bm.Active, "bridge Alt+Tab opens the switcher");
+            Check(bm.FromBridge(false, false, out ba, out bg) && ba == KeyAction.Next, "bridge Alt+Tab while open: next");
+            Check(bm.FromBridge(true, false, out ba, out bg) && ba == KeyAction.Prev, "bridge Alt+Shift+Tab while open: previous");
+            Check(!bm.Key(Tab, KeyMachine.TabScan, false, true, false, false, out ba, out bg) && ba == KeyAction.None, "a Tab release after a bridge press is not swallowed");
+            Check(!bm.Key(Alt, 0, false, false, false, false, out ba, out bg) && ba == KeyAction.Commit && !bm.Active, "Alt release seen by the hook commits a bridged show");
+            Check(bm.FromBridge(true, false, out ba, out bg) && ba == KeyAction.OpenBack, "bridge Alt+Shift+Tab opens backwards");
+            bm.End();
+            Check(bm.FromBridge(false, true, out ba, out bg) && ba == KeyAction.None && !bm.Active, "bridge Ctrl+Alt+Tab does not open, like the hook");
+            bm.LeaveAlone = delegate { return true; };
+            Check(bm.FromBridge(false, false, out ba, out bg) && ba == KeyAction.None && !bm.Active, "the hook's refusals (LeaveAlone) apply to the bridge too");
+            bm.LeaveAlone = delegate { return false; };
+            clockMs = 10000;
+            Check(bm.Key(Tab, KeyMachine.TabScan, true, true, false, false, out ba, out bg) && ba == KeyAction.Open, "the hook opens on Alt+Tab");
+            clockMs = 10050;
+            Check(!bm.FromBridge(false, false, out ba, out bg) && ba == KeyAction.None, "a bridge message 50 ms after the hook handled Tab is dropped");
+            clockMs = 10000 + Logic.BridgeEchoMs;
+            Check(bm.FromBridge(false, false, out ba, out bg) && ba == KeyAction.Next, "a bridge message later is a new step");
+            bm.End();
+
+            // Мод на месте: открывающий Tab — к моду, Alt+` и шаги — у перехватчика; не пришло — доверие снято
+            bool modOn = true, bridgeOn = true;
+            bm.ModPresent = delegate { return modOn; };
+            bm.BridgeUp = delegate { return bridgeOn; };
+            clockMs = 20000;
+            Check(!bm.Key(Tab, KeyMachine.TabScan, true, true, false, false, out ba, out bg) && ba == KeyAction.Defer && !bm.Active && bm.Trust.Pending, "mod present: the hook lets the opening Tab through");
+            Check(!bm.Key(Tab, KeyMachine.TabScan, true, true, true, false, out ba, out bg) && ba == KeyAction.Defer, "and Shift+Tab too");
+            clockMs = 20005;
+            Check(bm.FromBridge(false, false, out ba, out bg) && ba == KeyAction.Open && bm.Active, "a Tab passed to the mod is not mistaken for an echo: the bridge message opens");
+            bm.Trust.Arrived();
+            Check(bm.Key(Tab, KeyMachine.TabScan, true, true, false, false, out ba, out bg) && ba == KeyAction.Next, "steps while open: the hook swallows Tab");
+            bm.End();
+            Check(bm.Key(0xC0, KeyMachine.GraveScan, true, true, false, false, out ba, out bg) && ba == KeyAction.OpenSame, "Alt+` is opened by the hook itself even with the mod");
+            bm.End();
+            bridgeOn = false;
+            Check(bm.Key(Tab, KeyMachine.TabScan, true, true, false, false, out ba, out bg) && ba == KeyAction.Open, "no bridge window: the hook opens itself");
+            bm.End();
+            bridgeOn = true;
+            clockMs = 30000;
+            bm.Key(Tab, KeyMachine.TabScan, true, true, false, false, out ba, out bg);
+            Check(ba == KeyAction.Defer && bm.Trust.Check(30000 + ModTrust.WaitMs), "no bridge message in time: distrusted");
+            Check(bm.Key(Tab, KeyMachine.TabScan, true, true, false, false, out ba, out bg) && ba == KeyAction.Open, "distrusted: the next Alt+Tab is swallowed and opened by the hook");
+            bm.End();
+            bm.Trust.Arrived();
+            Check(!bm.Key(Tab, KeyMachine.TabScan, true, true, false, false, out ba, out bg) && ba == KeyAction.Defer, "trust back: the opening Tab goes to the mod again");
+            modOn = false;
+
             // ── Пробная сборка из временной папки ──
             string tempDir = @"C:\Users\Someone\AppData\Local\Temp\";
             Check(Logic.InFolder(@"C:\Users\Someone\AppData\Local\Temp\claude\x\hang\SmenaTest.exe", tempDir), "an exe deep in the temp folder is in it");

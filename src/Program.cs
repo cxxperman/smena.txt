@@ -35,6 +35,9 @@
 //                       поток — сбросить показ. Больше 10500 — проверяется и выход программы (в пробе он подменён)
 //   --asideprobe        проверить «отойти в сторону» на время игры (Aside.cs) без экрана и без настоящего перехвата клавиатуры:
 //                       перехватчик — заглушка, список процессов подменён. Одна строка итога, код выхода 0 — всё так
+//   --bridgeprobe       проверить приёмник для мода Windhawk (Bridge.cs) без экрана и без мода: окно-приёмник с пробным
+//                       именем класса, сообщения шлёт свой поток, перехватчик — заглушка, «мод на месте» подменён.
+//                       Одна строка итога, код выхода 0 — всё так
 // Обычный запуск (без ключей проверки) из временной папки запрещён — это пробная сборка; SMENA_ALLOW_TEMP=1 — разрешить.
 // Для проверок же: SMENA_HUB_PORT — хаб на другом порту, SMENA_DATA — другая папка для настроек,
 // SMENA_TRACE=<файл> — каждый настоящий показ объёмного вида дописывает туда строку отметок времени (Marks.cs),
@@ -126,6 +129,14 @@ namespace DevTxt.Smena
                 // Без мьютекса, настроек, хаба и экрана; перехватчик — заглушка
                 string line;
                 int code = AsideProbe.Run(out line);
+                try { var o = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)); o.WriteLine(line); o.Flush(); } catch { }
+                return code;
+            }
+            if (Has(args, "--bridgeprobe"))
+            {
+                // Без мьютекса, настроек, хаба и экрана; окно-приёмник — с пробным именем класса, перехватчик — заглушка
+                string line;
+                int code = BridgeProbe.Run(out line);
                 try { var o = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)); o.WriteLine(line); o.Flush(); } catch { }
                 return code;
             }
@@ -241,10 +252,16 @@ namespace DevTxt.Smena
 
             // Перехватчик клавиш: только в обычном запуске и только пока он нужен
             Hook.Allowed = !headless && !Has(args, "--no-hook");
-            Hook.Setup(machine, app.Dispatcher, switcher.Handle);
+            // Мост для мода Windhawk (Bridge.cs) — там же, где перехватчик: в проверочных режимах окна-приёмника нет.
+            // Мод на месте — перехватчик пропускает открывающий Tab к нему (Logic.PassToMod)
+            Bridge.Allowed = Hook.Allowed;
+            machine.ModPresent = delegate { return Bridge.ModPresent; };
+            machine.BridgeUp = delegate { return Bridge.Up; };
+            Bridge.Setup(machine, app.Dispatcher, switcher.FromBridge);
+            Hook.Setup(machine, app.Dispatcher, Bridge.Keys(switcher));
             // Перехватчик отдаёт окну действие — сторож ждёт ответа потока окна (завис — клавиши идут мимо нас)
             if (switcher.Guard != null) Hook.Posting = switcher.Guard.Arm;
-            Action sync = delegate { Hook.Sync(HookWanted); };
+            Action sync = delegate { Hook.Sync(HookWanted); Bridge.Sync(); };
             Prefs.Changed += sync;
             sync();
             // Сборщик мусора не останавливает программу надолго: долгая пауза — повод для Windows снять перехватчик
@@ -259,6 +276,7 @@ namespace DevTxt.Smena
             AppHub.Show = switcher.OpenSticky;
             AppHub.Start(app.Dispatcher);
             Aside.Start(app.Dispatcher);
+            Bridge.Start();
 
             // Без трея решение о своём значке принимается так же — и пишется строкой: так связь с core.txt проверяется без экрана
             if (headless) Tray.Follow(Say);
@@ -272,6 +290,7 @@ namespace DevTxt.Smena
                 {
                     Quitting = true;
                     Aside.Stop();
+                    Bridge.Stop();
                     Hook.Stop();
                     AppHub.Stop();
                     Tray.Stop();
@@ -293,6 +312,8 @@ namespace DevTxt.Smena
                 Win.Watch(delegate(IntPtr before)
                 {
                     if (!Hook.Allowed || !Prefs.Replace || Prefs.Paused || !Hook.Installed) return;
+                    // Перехватчик сам пропустил Tab к моду Windhawk, а мод не ответил: об этом пишет Bridge (ModTrust)
+                    if (machine.Trust.Pending) return;
                     string who = Win.Describe(before);
                     if (Prefs.Games && Win.Fullscreen(before)) { Journal.Write("Alt+Tab отдан Windows: впереди окно на весь экран — " + who + ". Это настройка «Не вмешиваться в играх»"); return; }
                     if (Win.Elevated(before)) { Journal.Write("Alt+Tab не перехвачен: впереди окно с правами администратора — " + who + ". В таких окнах Windows не даёт перехватывать клавиши"); return; }
@@ -313,6 +334,7 @@ namespace DevTxt.Smena
                 warm.Start();
             }
             app.Run();
+            Bridge.Stop();
             GC.KeepAlive(mutex);
             return 0;
         }
