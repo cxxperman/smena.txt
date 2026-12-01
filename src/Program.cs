@@ -23,6 +23,10 @@
 //                       первого и последнего кадров с «рабочим столом». --pick-min — выбрано свёрнутое окно: его карточка
 //                       летит на место, где окно встанет после разворачивания; --pick-min miss — место предсказано мимо,
 //                       и карточка доводится до настоящего
+//   --demo --record ПАПКА [--scene имя] [--view ВИД]  сцена переключателя кадрами PNG для GIF (0001.png, 0002.png…, 25 кадров
+//                       в секунду) без экрана, только на выдуманных окнах: hero (по умолчанию) — сетка из 9 окон, views —
+//                       объёмные виды подряд (--view ВИД — один этот вид), many — 25 окон, ряды прокручиваются.
+//                       Код выхода 0 — записано, 2 — незнакомая сцена, 1 — не вышло
 //   --flipprobe [файл.png] проверить объёмную сцену живьём без экрана (раскладка — --view, по умолчанию «Стопка»): свои
 //                       спрятанные цветные окна, спрятанная сцена на них, 3 секунды листания; одна строка замеров в вывод,
 //                       код выхода 0 — сцена отработала без ошибок и все свои окна дали кадры. В файл — сцена в середине
@@ -216,6 +220,16 @@ namespace DevTxt.Smena
                     int pickMin = !Has(args, "--pick-min") ? 0 : Arg(args, "--pick-min") == "miss" ? 2 : 1;
                     line = new FlipView().Film(film, Math.Max(640, w), Math.Max(400, h), fps, pickMin);
                 }
+                try { var o = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)); o.WriteLine(line); o.Flush(); } catch { }
+                return code;
+            }
+
+            string record = Arg(args, "--record");
+            if (record != null && demo)
+            {
+                // Сцена в кадры; окон на экране нет, хаб, перехватчик и настройки не трогаются
+                string line;
+                int code = Recorder.Run(record, Arg(args, "--scene"), Arg(args, "--view"), out line);
                 try { var o = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)); o.WriteLine(line); o.Flush(); } catch { }
                 return code;
             }

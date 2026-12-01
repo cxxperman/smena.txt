@@ -67,7 +67,7 @@ namespace DevTxt.Smena
         public int ZRank;                   // место окна в настоящем порядке окон на экране: больше — выше (дома карточки лежат так же)
     }
 
-    class FlipView : Window
+    partial class FlipView : Window
     {
         const double Blur = 40;             // радиус размытия фона, в точках
         const double BlurCacheScale = 0.5;  // готовое размытие хранится в половину разрешения экрана: деталей в нём нет

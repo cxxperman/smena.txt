@@ -37,7 +37,7 @@ namespace DevTxt.Smena
         public bool LastVisible;
     }
 
-    class Switcher : Window
+    partial class Switcher : Window
     {
         const double PanelPad = 14, Footer = 30, Shadow = 40;
         public const int RevealMs = 150;   // столько держат Alt после Tab, прежде чем панель появится; быстрее — переключение без панели
@@ -777,13 +777,7 @@ namespace DevTxt.Smena
                 bool moving = hx != tx || hy != ty || sy != tsy, scrolling = sy != tsy;
                 if (moving)
                 {
-                    Layout.Spring(ref hx, ref hvx, tx, Tokens.Motion.SpringFadeStiffness, Tokens.Motion.SpringFadeDamping, dt);
-                    Layout.Spring(ref hy, ref hvy, ty, Tokens.Motion.SpringFadeStiffness, Tokens.Motion.SpringFadeDamping, dt);
-                    Layout.Spring(ref sy, ref svy, tsy, Tokens.Motion.SpringShapeStiffness, Tokens.Motion.SpringShapeDamping, dt);
-                    if (Math.Abs(hx - tx) < 0.3 && Math.Abs(hvx) < 2) { hx = tx; hvx = 0; }
-                    if (Math.Abs(hy - ty) < 0.3 && Math.Abs(hvy) < 2) { hy = ty; hvy = 0; }
-                    if (Math.Abs(sy - tsy) < 0.3 && Math.Abs(svy) < 2) { sy = tsy; svy = 0; }
-                    Place();
+                    Glide(dt);
                     if (scrolling) strip.UpdateLayout();
                 }
                 // Места превью пересчитываются, только когда едут ряды; иначе меняется разве что прозрачность
@@ -791,6 +785,18 @@ namespace DevTxt.Smena
                 if (!moving && !awaiting && now >= fadeEnd) StopTicking();
             }
             catch { Abort(); }
+        }
+
+        // Подсветка и ряды доезжают пружиной за шаг dt, с; доехали — встают точно на место (этот же шаг — у записи --record)
+        void Glide(double dt)
+        {
+            Layout.Spring(ref hx, ref hvx, tx, Tokens.Motion.SpringFadeStiffness, Tokens.Motion.SpringFadeDamping, dt);
+            Layout.Spring(ref hy, ref hvy, ty, Tokens.Motion.SpringFadeStiffness, Tokens.Motion.SpringFadeDamping, dt);
+            Layout.Spring(ref sy, ref svy, tsy, Tokens.Motion.SpringShapeStiffness, Tokens.Motion.SpringShapeDamping, dt);
+            if (Math.Abs(hx - tx) < 0.3 && Math.Abs(hvx) < 2) { hx = tx; hvx = 0; }
+            if (Math.Abs(hy - ty) < 0.3 && Math.Abs(hvy) < 2) { hy = ty; hvy = 0; }
+            if (Math.Abs(sy - tsy) < 0.3 && Math.Abs(svy) < 2) { sy = tsy; svy = 0; }
+            Place();
         }
 
         // Говорит Windows, где стоит каждое живое превью и насколько оно прозрачно (как панель). Windows рисует превью сама,

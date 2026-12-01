@@ -1330,6 +1330,14 @@ namespace DevTxt.Smena
             Check(Logic.RefuseTempRun(true, null) && Logic.RefuseTempRun(true, "") && Logic.RefuseTempRun(true, "0") && Logic.RefuseTempRun(true, "yes"), "a plain run from temp is refused");
             Check(!Logic.RefuseTempRun(true, "1") && !Logic.RefuseTempRun(true, " 1 ") && !Logic.RefuseTempRun(false, null), "SMENA_ALLOW_TEMP=1 allows it; outside temp nothing is refused");
 
+            // Запись сцен (--record): имена, которые ждёт README; без --scene — hero, незнакомое — null (код выхода 2)
+            Check(Recorder.SceneName(null) == "hero" && Recorder.SceneName("") == "hero", "record: no --scene means hero");
+            Check(Recorder.SceneName("hero") == "hero" && Recorder.SceneName("views") == "views" && Recorder.SceneName("many") == "many", "record: hero, views and many are known scenes");
+            Check(Recorder.SceneName("Hero") == null && Recorder.SceneName("bin") == null, "record: an unknown scene is refused");
+            Check(Recorder.FrameMs == 40 && Array.TrueForAll(Recorder.Views, delegate(string v) { return Prefs.Is3D(v); }), "record: 25 frames a second, views scene uses only 3D views");
+            string recLine;
+            Check(Recorder.Run(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "smena-record-never"), "nope", null, out recLine) == 2 && recLine.Contains("nope"), "record: an unknown scene exits with 2 and touches nothing");
+
             Console.WriteLine(failed == 0 ? "all passed (" + checks + " checks)" : failed + " of " + checks + " failed");
             return failed == 0 ? 0 : 1;
         }
