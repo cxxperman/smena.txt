@@ -437,6 +437,15 @@ namespace DevTxt.Smena
             s = AppHub.Settings();
             Check(Item(s, "games")["section"] as string == "games", "«Не вмешиваться в играх» goes to the «Игры» page of core.txt");
             foreach (string key in new string[] { "replace", "sameApp", "allDesktops", "size" }) Check(!Item(s, key).ContainsKey("section"), key + " stays on the smena page of core.txt");
+            // Запуск вместе с Windows: на странице core.txt «Запуск и обновления»; в проверках реестр не трогается
+            Check(!Autostart.Live, "the self-test never writes the Windows registry");
+            Check(Item(s, "autostart")["section"] as string == "startup" && (bool)Item(s, "autostart")["value"] == false, "«Запускать вместе с Windows» goes to «Запуск и обновления» in core.txt, off until switched on");
+            Check(Autostart.Command(@"C:\X\Smena.exe") == "\"C:\\X\\Smena.exe\"" && Autostart.Name == "Smena" && Autostart.RunKey == @"Software\Microsoft\Windows\CurrentVersion\Run", "the Run entry is «Smena» with the path in quotes, so core.txt can find and move it");
+            AppHub.Apply("autostart", true);
+            Check(Autostart.IsOn() && (bool)Item(AppHub.Settings(), "autostart")["value"], "settings.set autostart=true switches it on and the description shows it");
+            Check(Throws(delegate { AppHub.Apply("autostart", "yes"); }) && Autostart.IsOn(), "the autostart switch does not take text");
+            AppHub.Apply("autostart", false);
+            Check(!Autostart.IsOn() && !(bool)Item(AppHub.Settings(), "autostart")["value"], "…and off again");
             back = new JavaScriptSerializer().DeserializeObject(new JavaScriptSerializer().Serialize(s)) as Dictionary<string, object>;
             Check(back != null && Item(back, "games")["section"] as string == "games" && Item(back, "games")["key"] as string == "games", "the section survives JSON, the key stays the same");
 

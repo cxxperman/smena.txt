@@ -59,7 +59,9 @@ namespace DevTxt.Smena
             {
                 HubLink.Msg("key", "replace", "type", "switch", "label", "Заменять Alt+Tab", "hint", "Вместо системного переключателя окон открывается этот", "value", Prefs.Replace),
                 HubLink.Msg("key", "sameApp", "type", "switch", "label", "Alt+` — окна того же приложения", "hint", "Клавиша над Tab перебирает окна программы, в которой вы сейчас", "value", Prefs.SameApp),
-                HubLink.Msg("key", "games", "type", "switch", "label", "Не вмешиваться в играх", "hint", GamesHint, "value", Prefs.Games, "section", "games")
+                HubLink.Msg("key", "games", "type", "switch", "label", "Не вмешиваться в играх", "hint", GamesHint, "value", Prefs.Games, "section", "games"),
+                // section — core.txt показывает пункт на общей странице «Общие» → «Запуск и обновления», рядом с остальными приложениями
+                HubLink.Msg("key", "autostart", "type", "switch", "label", "Запускать вместе с Windows", "hint", "Alt+Tab открывает smena.txt сразу после входа в Windows", "value", Autostart.IsOn(), "section", "startup")
             };
             var options = new object[Prefs.Views.Length];
             for (int i = 0; i < options.Length; i++) options[i] = HubLink.Msg("value", Prefs.Views[i], "label", Prefs.ViewLabels[i]);
@@ -177,6 +179,13 @@ namespace DevTxt.Smena
                 Prefs.Set(key, v);
                 return;
             }
+            if (key == "autostart")
+            {
+                // Хранит сама Windows (раздел Run), а не settings.json
+                if (!(value is bool)) throw new Exception("нужно «да» или «нет»");
+                Autostart.Set((bool)value);
+                return;
+            }
             if (key == "replace" || key == "sameApp" || key == "games" || key == "allDesktops")
             {
                 if (!(value is bool)) throw new Exception("нужно «да» или «нет»");
@@ -285,6 +294,40 @@ namespace DevTxt.Smena
                 finally { if (published == before) Publish(); }   // core.txt ждёт полную картину, даже если ничего не изменилось
             });
             return result;
+        }
+    }
+
+    // Запуск вместе с Windows: значение «Smena» в HKCU\…\Run, как у dock.txt и kapsula.txt. Путь — в кавычках: по имени
+    // файла в нём core.txt находит запись и переносит её, когда программа переезжает. Пока Live выключен (--demo, --shot,
+    // --selftest, --headless, пробы), реестр не трогается совсем: переключатель живёт только в памяти.
+    static class Autostart
+    {
+        public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Name = Program.Name;
+        public static bool Live;
+        static bool memory;
+
+        public static string Command(string exe) { return "\"" + exe + "\""; }
+
+        public static bool IsOn()
+        {
+            if (!Live) return memory;
+            try { using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue(Name) != null; }
+            catch { return false; }
+        }
+
+        public static void Set(bool on)
+        {
+            if (!Live) { memory = on; return; }
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (k == null) return;
+                    if (on) k.SetValue(Name, Command(System.Reflection.Assembly.GetExecutingAssembly().Location));
+                    else k.DeleteValue(Name, false);
+                }
+            }
+            catch { }
         }
     }
 }

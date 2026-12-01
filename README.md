@@ -74,6 +74,7 @@ Ctrl+Alt+Tab и Win+Tab остаются системными.
 | `sameApp` | Alt+` — окна того же приложения | да |
 | `games` | Не вмешиваться в играх | да |
 | `allDesktops` | Показывать окна со всех рабочих столов | нет |
+| `autostart` | Запускать вместе с Windows (`section: "startup"` — в core.txt на странице «Общие» → «Запуск и обновления»). Хранится не в `settings.json`, а в самой Windows: значение `Smena` в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` с путём к `Smena.exe` в кавычках. В `--demo`, `--shot`, `--selftest`, `--headless` и пробах реестр не трогается | нет |
 | `view` | Вид переключателя (выбор, `choice`): `grid` — сетка, `flip` — «Стопка», `cascade` — «Каскад», `cover` — «Обложки», `carousel` — «Карусель», `fan` — «Веер», `panorama` — «Панорама», `helix` — «Спираль», `rolodex` — «Барабан», `tunnel` — «Туннель» | `grid` |
 | `size` | Размер превью, 160–360 с шагом 20 (только для сетки) | 240 |
 

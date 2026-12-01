@@ -167,6 +167,8 @@ namespace DevTxt.Smena
 
             bool created = true;
             Mutex mutex = null;
+            // Запуск вместе с Windows пишется в реестр только в обычном запуске
+            Autostart.Live = shot == null && !demo && !probe && !headless;
             if (shot == null && !demo && !probe && !headless) mutex = new Mutex(true, "devtxt_" + Id + "_single_instance", out created);
             if (!created)
             {
