@@ -17,7 +17,8 @@ namespace DevTxt.Smena
     sealed class IconicShot : IDisposable
     {
         [StructLayout(LayoutKind.Sequential)] struct SIZE { public int W, H; }
-        [StructLayout(LayoutKind.Sequential)]
+        // DWM_THUMBNAIL_PROPERTIES: в dwmapi.h упакована по байту (pshpack1) — fVisible сразу за opacity, без выравнивания
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
         struct THUMBPROPS { public uint Flags; public Win.RECT Dest, Source; public byte Opacity; public bool Visible, ClientOnly; }
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowEx(uint ex, string cls, string title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);

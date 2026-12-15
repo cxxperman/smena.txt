@@ -8,8 +8,8 @@
 //   --selftest          проверить отбор и порядок окон, клавиши, раскладку, настройки; код выхода 0 — всё в порядке
 //   --headless          без трея и без окон: только связь с хабом (для проверок протокола). Перехватчик не ставится.
 //                       Что было бы со своим значком в трее (виден, ждёт core.txt, спрятан), пишется строкой в вывод.
-//   --no-hook           работать как обычно, но перехватчик клавиш не ставить; переключатель открывается только командой «show»
-//                       без страницы и кнопкой «Показать»
+//   --no-hook           работать как обычно, но перехватчик клавиш не ставить; переключатель открывается только командами «show»
+//                       без страницы и «switcher.show» и кнопкой «Показать»
 //   --probe [файл]      сосчитать настоящие окна, попробовать завести живое превью на спрятанном окне, написать одну строку и выйти
 //   --capture [файл.png] проверить живую картинку окна (Windows.Graphics.Capture → WPF) на своём окне, спрятанном DWM:
 //                       одна строка итога в вывод, код выхода 0 — картинка пришла и цвета совпали; в файл — полученный кадр.
@@ -31,9 +31,10 @@
 //                       спрятанные цветные окна, спрятанная сцена на них, 3 секунды листания; одна строка замеров в вывод,
 //                       код выхода 0 — сцена отработала без ошибок и все свои окна дали кадры. В файл — сцена в середине
 //                       прогона, на общем фоне dev.txt вместо экрана
-//   --flipprobe --real  та же спрятанная сцена на настоящих окнах (список — как при Alt+Tab), три показа подряд; окна только
-//                       захватываются, ничего не выводится вперёд. Одна строка: время от нажатия до первого кадра, доля полёта на нём,
-//                       кадры полёта и ухода, худший промежуток между кадрами
+//   --flipprobe --real  та же спрятанная сцена на настоящих окнах (список — как при Alt+Tab), четыре показа подряд: первый —
+//                       холодный, четвёртый закрывается посреди полёта; окна только захватываются, ничего не выводится
+//                       вперёд. Одна строка: время от нажатия до первого кадра, доля полёта на нём, кадры полёта и ухода,
+//                       худший промежуток между кадрами
 //   --flipprobe --stall МС  проверить сторожа потока окна (Stall.cs): два своих окна 1×1 в углу экрана, их поток замирает
 //                       на МС (не меньше 2000); сторож должен сам спрятать окна и отдать Alt+Tab Windows, а очнувшийся
 //                       поток — сбросить показ. Больше 10500 — проверяется и выход программы (в пробе он подменён)
@@ -234,6 +235,13 @@ namespace DevTxt.Smena
                 return code;
             }
 
+            // Игра под античитом уже идёт — «в стороне» решается сразу, до видеокарты (Prepare), перехватчика и моста (sync),
+            // слежения за окнами (Win.Watch) и значков (Win.WarmIcons): все они смотрят на Aside.On и тогда не заводятся.
+            // Повода больше нет — перехватчик, мост и слежение ставит Aside.Wire, видеокарту — Switcher (MendGpu), значки — таймер ниже.
+            // --demo и --probe в сторону не уходят. Подмена списка процессов (SMENA_FAKE_PROCS) — только без окон, для проверок
+            Procs.AllowFake = headless;
+            if (!demo && !probe) Aside.First();
+
             var switcher = new Switcher(demo, headless);
             switcher.Prepare();
             if (probe)
@@ -244,12 +252,13 @@ namespace DevTxt.Smena
                 return 0;
             }
 
-            // Приложение живёт весь день: ошибка в одном показе не должна ни ронять его, ни оставлять затемнение на экране
-            app.DispatcherUnhandledException += delegate(object s, DispatcherUnhandledExceptionEventArgs e)
+            // Приложение живёт весь день: ошибка в одном показе не должна ни ронять его, ни оставлять затемнение на экране.
+            // Прямо на Dispatcher: цикл сообщений ниже идёт без Application.Run. В журнал — с его пределом размера
+            app.Dispatcher.UnhandledException += delegate(object s, DispatcherUnhandledExceptionEventArgs e)
             {
                 e.Handled = true;
                 switcher.Abort();
-                try { if (Prefs.Persist) { Directory.CreateDirectory(Prefs.Dir); File.AppendAllText(Path.Combine(Prefs.Dir, "smena.log"), DateTime.Now.ToString("s") + " " + e.Exception + "\r\n"); } } catch { }
+                Journal.Write(e.Exception.ToString());
             };
 
             if (demo)
@@ -262,7 +271,9 @@ namespace DevTxt.Smena
             }
 
             var machine = new KeyMachine();
-            machine.LeaveAlone = delegate { return Aside.On || Logic.LeaveAlone(Prefs.Paused, Prefs.Replace, Prefs.Games, Prefs.Games && Win.GameFrontAhead()); };
+            // «Впереди игра?» спрашивается под замком KeyMachine — в перехватчике и в потоке окна (сообщение моста). Имя
+            // процесса здесь — только из готового снимка: новый снимок задержал бы перехватчик, который ждёт этот замок
+            machine.LeaveAlone = delegate { return Aside.On || Logic.LeaveAlone(Prefs.Paused, Prefs.Replace, Prefs.Games, Prefs.Games && Procs.FromCache(Win.GameFrontAhead)); };
             machine.SameApp = delegate { return Prefs.SameApp; };
             switcher.Machine = machine;
 
@@ -283,9 +294,7 @@ namespace DevTxt.Smena
             // Сборщик мусора не останавливает программу надолго: долгая пауза — повод для Windows снять перехватчик
             try { System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency; } catch { }
 
-            // Пока идёт игра — в стороне (Aside.cs): перехватчик снят, захваты закрыты, чужие окна не трогаются.
-            // Подмена списка процессов (SMENA_FAKE_PROCS) — только без окон, для проверок
-            Procs.AllowFake = headless;
+            // Пока идёт игра — в стороне (Aside.cs): перехватчик снят, захваты закрыты, чужие окна не трогаются
             Aside.CoreGame = delegate { return AppHub.CoreGame; };
             Aside.Wire(switcher, sync);
 
@@ -300,7 +309,8 @@ namespace DevTxt.Smena
             if (!headless)
             {
                 var about = new AboutWindow(false);
-                about.Try = delegate { about.Hide(); switcher.OpenSticky(); };
+                // Сначала показ, потом окно прячется: монитор берётся по окну «О программе», а если показывать нечего — оно остаётся
+                about.Try = delegate { if (switcher.OpenSticky()) about.Hide(); };
                 AppHub.Open = about.ShowWindow;   // «Открыть» в меню core.txt, пока своего значка нет
                 Action quit = delegate
                 {
@@ -310,7 +320,7 @@ namespace DevTxt.Smena
                     Hook.Stop();
                     AppHub.Stop();
                     Tray.Stop();
-                    app.Shutdown();
+                    app.Dispatcher.InvokeShutdown();
                 };
                 AppHub.Quit = quit;   // «Закрыть» в меню core.txt
                 Tray.Start(about, quit);
@@ -324,17 +334,33 @@ namespace DevTxt.Smena
                 }
                 // Сторож следит, какое окно впереди, — из этого складывается порядок окон «от недавнего к давнему».
                 // И ещё: если при зажатом Alt открылся системный переключатель, значит, мы клавишу не получили.
-                // Записываем почему и, если перехватчик сняла Windows, сразу ставим его заново.
+                // Записываем почему и, если перехватчик сняла Windows, ставим его заново — как только Alt отпущен.
+                // Пока Alt зажат, системный переключатель ещё открыт: свежий перехватчик на следующем Tab открыл бы
+                // поверх него smena.txt, и на отпускании Alt переключились бы оба, каждый к своему окну.
+                var rehook = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+                rehook.Tick += delegate
+                {
+                    if (Win.KeyDown(KeyMachine.Alt)) return;
+                    rehook.Stop();
+                    Hook.Restart();
+                };
                 Win.Watch(delegate(IntPtr before)
                 {
+                    // Ctrl+Alt+Tab и Win+Tab перехватчик нарочно оставляет Windows — это не сбой
+                    if (Win.KeyDown(KeyMachine.Ctrl) || Win.KeyDown(KeyMachine.LWin) || Win.KeyDown(KeyMachine.RWin)) return;
+                    // Системный переключатель на экране: до отпускания Alt Alt+Tab — его, иначе следующий Tab открыл бы
+                    // smena.txt поверх него (KeyMachine.Yield)
+                    Bridge.Yield();
                     if (!Hook.Allowed || !Prefs.Replace || Prefs.Paused || !Hook.Installed) return;
                     // Перехватчик сам пропустил Tab к моду Windhawk, а мод не ответил: об этом пишет Bridge (ModTrust)
                     if (machine.Trust.Pending) return;
+                    // Приёмник опоздал с ответом моду и отказал — системный переключатель открыл мод, перехватчик на месте
+                    if (Bridge.RefusedLately(Environment.TickCount)) { Journal.Write("Alt+Tab отдан Windows: smena.txt не успела ответить моду Windhawk"); return; }
                     string who = Win.Describe(before);
                     if (Prefs.Games && Win.Fullscreen(before)) { Journal.Write("Alt+Tab отдан Windows: впереди окно на весь экран — " + who + ". Это настройка «Не вмешиваться в играх»"); return; }
                     if (Win.Elevated(before)) { Journal.Write("Alt+Tab не перехвачен: впереди окно с правами администратора — " + who + ". В таких окнах Windows не даёт перехватывать клавиши"); return; }
-                    Journal.Write("Alt+Tab не перехвачен: Windows сняла перехватчик клавиш (впереди " + who + "). Поставлен заново");
-                    Hook.Restart();
+                    Journal.Write("Alt+Tab не перехвачен: Windows сняла перехватчик клавиш (впереди " + who + "). Ставится заново, как только отпустят Alt");
+                    rehook.Start();
                 });
                 if (Hook.Allowed)
                 {
@@ -349,7 +375,10 @@ namespace DevTxt.Smena
                 warm.Tick += delegate { if (!switcher.IsOpen) Win.WarmIcons(); };
                 warm.Start();
             }
-            app.Run();
+            // Цикл сообщений — без Application.Run: тот заводит скрытое окно, которое на вопрос Windows «можно завершать
+            // сеанс?» (WM_QUERYENDSESSION) сразу закрывает программу. Выключение отменили — а smena.txt уже нет.
+            // Без него на вопрос отвечает обычное «можно», и программа живёт, пока сеанс не кончится на самом деле
+            Dispatcher.Run();
             Bridge.Stop();
             GC.KeepAlive(mutex);
             return 0;
@@ -488,6 +517,7 @@ namespace DevTxt.Smena
         public static string View = "grid";               // вид переключателя: "grid" — сетка, иначе объёмная раскладка (Views)
         public static bool Persist = true;                 // false — ничего не писать на диск (--demo)
         // Свои имена процессов к спискам игр (Games): ключ asideProcesses в settings.json, в интерфейсе его нет.
+        // Читается при запуске и заново при каждой записи настроек (Save).
         // Меняется только целиком — его читают и из других потоков.
         public static volatile string[] Extra = new string[0];
         public static event Action Changed;                // вызывается в потоке окна
@@ -502,6 +532,9 @@ namespace DevTxt.Smena
             }
         }
         static string FilePath { get { return Path.Combine(Dir, "settings.json"); } }
+        // Копия settings.json, который не читается (Broken): в нём могли быть свои имена процессов, вписанные руками
+        public static string BadPath { get { return Path.Combine(Dir, "settings.json.bad"); } }
+        static string kept;   // что уже сохранено в settings.json.bad за этот запуск: то же второй раз не копируется
 
         public static void Reset()
         {
@@ -522,12 +555,45 @@ namespace DevTxt.Smena
             return d.TryGetValue(key, out v) && v is bool ? (bool)v : fallback;
         }
 
-        public static void Load()
+        // Текст settings.json → настройки; null — не читается, why — почему
+        static Dictionary<string, object> Parse(string text, out string why)
         {
+            why = null;
             try
             {
-                var d = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(FilePath)) as Dictionary<string, object>;
-                if (d == null) return;
+                var d = new JavaScriptSerializer().DeserializeObject(text) as Dictionary<string, object>;
+                if (d == null) why = text.Trim().Length == 0 ? "файл пуст" : "внутри не объект JSON";
+                return d;
+            }
+            catch (Exception e)
+            {
+                // В тексте ошибки JavaScriptSerializer за местом ошибки идёт весь файл: оставляем только «что и где»
+                string m = e.Message;
+                int cut = m.IndexOf("): ");
+                why = cut > 0 ? m.Substring(0, cut + 1) : m;
+                return null;
+            }
+        }
+
+        // settings.json не читается: копия — в settings.json.bad, строка — в журнал. Одно и то же — один раз
+        static void Broken(string text, string why, string then)
+        {
+            if (!Persist || text == kept) return;
+            kept = text;
+            try { File.Copy(FilePath, BadPath, true); } catch { }
+            Journal.Write("Файл настроек settings.json не читается (" + why + "): " + then + ". Нечитаемый файл сохранён как settings.json.bad");
+        }
+
+        public static void Load()
+        {
+            string text;
+            try { text = File.ReadAllText(FilePath); }
+            catch { return; }   // файла ещё нет (или его сейчас не прочесть) — остаются значения по умолчанию
+            string why;
+            Dictionary<string, object> d = Parse(text, out why);
+            if (d == null) { Broken(text, why, "взяты настройки по умолчанию"); return; }
+            try
+            {
                 Replace = Flag(d, "replace", Replace);
                 SameApp = Flag(d, "sameApp", SameApp);
                 Games = Flag(d, "games", Games);
@@ -537,7 +603,7 @@ namespace DevTxt.Smena
                 if (d.TryGetValue("view", out v)) View = KnownView(v as string);
                 if (d.TryGetValue("asideProcesses", out v)) Extra = DevTxt.Smena.Games.Extra(v);
             }
-            catch { }   // файла ещё нет или он испорчен — остаются значения по умолчанию
+            catch { }   // что успели прочесть — взято, остальное — по умолчанию
         }
 
         public static void Save()
@@ -546,16 +612,55 @@ namespace DevTxt.Smena
             try
             {
                 Directory.CreateDirectory(Dir);
-                var d = new Dictionary<string, object>
+                // Файл читается заново: asideProcesses и незнакомые ключи могли поправить руками, пока программа работает.
+                // Они остаются как есть, а свои имена процессов сразу берутся в дело; свои настройки пишутся поверх
+                Dictionary<string, object> disk = null;
+                if (File.Exists(FilePath))
                 {
-                    { "replace", Replace }, { "sameApp", SameApp }, { "games", Games }, { "allDesktops", AllDesktops }, { "size", Size }, { "view", View }
-                };
-                // Свои имена процессов пишутся обратно, иначе первое же изменение настроек их стёрло бы
+                    string text = File.ReadAllText(FilePath), why;
+                    disk = Parse(text, out why);
+                    object v;
+                    if (disk == null) Broken(text, why, "записан заново с текущими настройками");
+                    else Extra = disk.TryGetValue("asideProcesses", out v) ? DevTxt.Smena.Games.Extra(v) : new string[0];
+                }
+                var d = disk ?? new Dictionary<string, object>();
+                d["replace"] = Replace; d["sameApp"] = SameApp; d["games"] = Games; d["allDesktops"] = AllDesktops; d["size"] = Size; d["view"] = View;
+                // Файла нет или он испорчен — свои имена процессов пишутся из памяти, иначе первое же изменение настроек их стёрло бы
                 string[] extra = Extra;
-                if (extra.Length > 0) d["asideProcesses"] = extra;
-                File.WriteAllText(FilePath, new JavaScriptSerializer().Serialize(d));
+                if (disk == null && extra.Length > 0) d["asideProcesses"] = extra;
+                Write(new JavaScriptSerializer().Serialize(d));
             }
-            catch { }
+            catch (Exception e)
+            {
+                // Не записалось и запасным путём: изменение действует до выхода из программы — журнал хотя бы знает почему
+                Journal.Write("Настройки не сохранены в settings.json (" + e.GetType().Name + ": " + e.Message + "): изменение действует до выхода из smena.txt");
+            }
+        }
+
+        // Запись целиком или никак: сначала во временный файл рядом, потом подмена. Пропал свет посреди записи —
+        // settings.json остаётся прежним, а не пустым
+        static void Write(string json)
+        {
+            string tmp = FilePath + ".tmp";
+            try
+            {
+                byte[] bytes = new System.Text.UTF8Encoding(false).GetBytes(json);
+                using (var f = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    f.Write(bytes, 0, bytes.Length);
+                    f.Flush(true);
+                }
+                if (!File.Exists(FilePath)) File.Move(tmp, FilePath);
+                else
+                {
+                    // Подменить не дали (файл держат открытым, его проверяет антивирус или синхронизация: тогда Windows
+                    // отвечает и «нет доступа») — хотя бы так. Не вышло и так — ошибка уходит в Save, а оттуда в журнал
+                    try { File.Replace(tmp, FilePath, null, true); }
+                    catch (IOException) { File.Copy(tmp, FilePath, true); }
+                    catch (UnauthorizedAccessException) { File.Copy(tmp, FilePath, true); }
+                }
+            }
+            finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
         }
 
         static void Announce(bool save)

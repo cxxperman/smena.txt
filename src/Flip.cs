@@ -54,7 +54,8 @@ namespace DevTxt.Smena
         public bool Restore, RestoreMax;
         public Win.RECT RestoreRect;
         public Pose RestoreHome;
-        public Pose Now;                    // где карточка стоит сейчас — с этого места начинается уход
+        public Pose Now;                    // где карточка стоит сейчас
+        public Pose From;                   // где она стояла, когда начался уход (Close): весь уход идёт от этой позы, а не от прошлого кадра
         public double Delay;                // задержка старта при появлении, мс (лесенка)
         public ImageBrush Brush;
         public ModelVisual3D Visual;
@@ -83,6 +84,7 @@ namespace DevTxt.Smena
         public Action<KeyAction> Keyed;     // клавиши, когда окно само в фокусе (показ командой)
         public Action Failed;               // ошибка в кадре или в обработчике: переключатель убирает всё
         public bool StayCloaked;            // --flipprobe: окно всё время остаётся спрятанным от глаз
+        public bool Closable;               // окно можно закрыть совсем (конец --flipprobe); иначе закрытие только отменяет показ
 
         // Замеры для --flipprobe
         public int SceneFrames, LiveOpened, LiveDied, Errors, Flew, Homes;
@@ -277,6 +279,22 @@ namespace DevTxt.Smena
                 Guard(delegate { if (Keyed != null) Keyed(a); });
             };
             Deactivated += delegate { if (phase == Phase.Shown && sticky && IsVisible) Guard(delegate { if (Cancelled != null) Cancelled(); }); };
+            // Окно сцены одно на всё время работы (Switcher.Prepare): закрытое уже не показать. Alt+F4 при показе командой
+            // (окно в фокусе) и любое другое закрытие — та же отмена; совсем окно закрывается только при выходе.
+            // Уход, который уже идёт, доигрывает, как после Esc; окно без показа, но на экране — прячется.
+            // Обработчик один — этот: переключатель своего на окно сцены не вешает.
+            // Ошибку наружу не пускаем (Guard уже убрал показ): исключение из Closing WPF доводит до закрытия окна
+            Closing += delegate(object s, System.ComponentModel.CancelEventArgs e)
+            {
+                if (Program.Quitting || Closable) return;
+                e.Cancel = true;
+                try
+                {
+                    if (phase == Phase.Shown) Guard(delegate { if (Cancelled != null) Cancelled(); });
+                    else if (phase == Phase.Idle && IsVisible) Guard(Hide);
+                }
+                catch { }
+            };
 
             // Если кадры почему-то не идут, спрятанным окно не остаётся
             uncloakGuard = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
@@ -556,10 +574,21 @@ namespace DevTxt.Smena
             Release(c);
             cards.RemoveAt(index);
             for (int i = 0; i < cards.Count; i++) cards[i].Index = i;
-            int n0 = cards.Count + 1, at = (int)((Math.Round(pos) % n0 + n0) % n0);
-            if (index < at) { pos -= 1; target -= 1; posFrom -= 1; }
+            Removed(index, cards.Count + 1, ref pos, ref target, ref posFrom);
             selected = Math.Max(0, Math.Min(selected, cards.Count - 1));
             Place();
+        }
+
+        // Из круга n0 карточек убрали карточку index: выбор (pos), его цель и начало скольжения — в круг на одну меньше,
+        // так, чтобы ни одна оставшаяся карточка не прыгнула. Сначала из всех трёх убираются целые обороты старого круга
+        // (pos может быть вне [0, n0) — в скольжении появления и в пружине через шов круга; разница между ними не меняется),
+        // затем, если убранная стояла раньше выбора, всё сдвигается на одну назад.
+        public static void Removed(int index, int n0, ref double pos, ref double target, ref double posFrom)
+        {
+            if (n0 <= 0) return;
+            double turns = Math.Floor(Math.Round(pos) / (double)n0) * n0;
+            pos -= turns; target -= turns; posFrom -= turns;
+            if (index < (int)Math.Round(pos)) { pos -= 1; target -= 1; posFrom -= 1; }
         }
 
         // Уход. target — окно, в которое переключились (null — отмена: все карточки по домам); done — когда сцена убрана
@@ -580,6 +609,7 @@ namespace DevTxt.Smena
             if (awaiting) { Hide(); return; }
             // Уход начинается оттуда, где карточки и фон сейчас, — даже если появление ещё не доиграло
             bgFrom = layerB.Opacity;
+            foreach (FlipCard c in cards) c.From = c.Now;
             EndGlide();
             phase = Phase.Leaving;
             appearing = false;
@@ -631,10 +661,11 @@ namespace DevTxt.Smena
             phase = Phase.Idle;
             awaiting = false; appearing = false; leaving = false;
             restoring = null;
-            foreach (FlipCard c in cards) Release(c);
+            // Карточки уходят вместе с картинками: спрятанное окно не держит до следующего показа ни картинок окон,
+            // ни кадра монитора (Rebuild с пустым списком сцену не трогает — она очищается явно)
+            foreach (FlipCard c in cards) { Release(c); c.Brush.ImageSource = null; }
             cards.Clear();
-            drawn.Clear();
-            Rebuild();
+            Empty();
             ReleaseBackground();
             DropEarly();
             DropStills();
@@ -804,9 +835,9 @@ namespace DevTxt.Smena
 
         void Build(List<WinItem> items, bool fake)
         {
-            foreach (FlipCard old in cards) Release(old);
+            foreach (FlipCard old in cards) { Release(old); old.Brush.ImageSource = null; }
             cards.Clear();
-            drawn.Clear();
+            Empty();
             Dictionary<IntPtr, int> ranks = fake ? null : ZOrder();
             for (int i = 0; i < items.Count; i++)
             {
@@ -1032,20 +1063,32 @@ namespace DevTxt.Smena
             }
             else
             {
-                pw = PlaqueW; ph = Math.Round(PlaqueW / c.Aspect);
+                PlaqueSize(c.Aspect, out pw, out ph);
                 el = Plaque(c.Item, pw, ph);
             }
             Paint(c, Snapshot(el, pw, ph));
         }
 
-        // Плашка: ровная подложка, крупный значок, у свёрнутого окна — подпись
-        static FrameworkElement Plaque(WinItem item, double pw, double ph)
+        // Размер плашки: пропорции окна, вписанные в квадрат PlaqueW×PlaqueW. Грань растягивает её на свой размер,
+        // а у высокого узкого окна картинка не растёт в высоту без меры (480 × 16 800 точек у окна 40×1400)
+        public static void PlaqueSize(double aspect, out double pw, out double ph)
         {
+            if (aspect >= 1) { pw = PlaqueW; ph = Math.Max(1, Math.Round(PlaqueW / aspect)); }
+            else { ph = PlaqueW; pw = Math.Max(1, Math.Round(PlaqueW * aspect)); }
+        }
+
+        // Плашка: ровная подложка, крупный значок, у свёрнутого окна — подпись. У узкого окна плашка узкая (PlaqueSize):
+        // значок уменьшается до её короткой стороны с полями, подпись — только на плашке, где она помещается целиком.
+        // Проверки зовут напрямую
+        internal static FrameworkElement Plaque(WinItem item, double pw, double ph)
+        {
+            const double IconMax = 72, Pad = 16, NoteMin = 120;   // значок; поля вокруг него; подпись — от такой плашки
+            double side = Math.Min(pw, ph);
             var col = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
-            var icon = Demo.IconOf(item, 72);
+            var icon = Demo.IconOf(item, Math.Max(1, Math.Min(IconMax, side - Math.Min(Pad, side / 4))));
             icon.HorizontalAlignment = HorizontalAlignment.Center;
             col.Children.Add(icon);
-            if (item.Minimized)
+            if (item.Minimized && side >= NoteMin)
             {
                 var note = Ui.T("Свёрнуто", Tokens.Size.Body, Ui.Label3, FontWeights.Normal);
                 note.HorizontalAlignment = HorizontalAlignment.Center; note.Margin = new Thickness(0, 12, 0, 0);
@@ -1389,7 +1432,7 @@ namespace DevTxt.Smena
                 Pose p = stack;
                 if (leaving)
                 {
-                    Pose from = c.Now;
+                    Pose from = c.From;
                     // Выбрали окно — домой летит только оно, остальные гаснут; отмена — домой все, у кого дом есть.
                     // Выбранное свёрнутое летит туда, где окно встанет после разворачивания.
                     bool restore = c == restoring;
@@ -1478,6 +1521,15 @@ namespace DevTxt.Smena
             foreach (FlipCard c in want) viewport.Children.Add(c.Visual);
             drawn.Clear();
             drawn.AddRange(want);
+        }
+
+        // Сцена без карточек: в Viewport3D только свет. Rebuild при пустых want и drawn выходит раньше, и карточки
+        // прошлого показа (с их картинками) остались бы в окне — до следующего показа и даже в первом его кадре
+        void Empty()
+        {
+            viewport.Children.Clear();
+            viewport.Children.Add(light);
+            drawn.Clear();
         }
 
         // ───────── Мышь ─────────
@@ -2032,6 +2084,45 @@ namespace DevTxt.Smena
             foreach (FlipCard c in cards)
                 if (c.Live != null && !c.Live.Dead) { count++; bytes += (long)c.Live.Width * c.Live.Height * 4; }
         }
+
+        // ───────── Для --selftest: сцена с выдуманными окнами без экрана и без окна Windows ─────────
+
+        // Сцена «Стопка» в покое на count выдуманных окнах, выбрано первое; у него есть место на экране — при уходе
+        // домой летит оно. reduced — «меньше движения».
+        public void Stage(int count, double width, double height, bool reduced)
+        {
+            Hide();
+            view = "flip";
+            mon = new Win.RECT { Right = (int)width, Bottom = (int)height };
+            scale = 1;
+            w = width; h = height;
+            sticky = false;
+            snap = reduced;
+            gliding = false;
+            Fit(w, h);
+            phase = Phase.Shown;
+            leaving = false; leaveTo = -1;
+            Build(Demo.Windows(count), true);
+            cards[0].HasHome = true;
+            cards[0].Home = Flip.Home(width * 0.2, height * 0.2, width * 0.6, height * 0.7, 0, 0, 1, w, h);
+            selected = 0;
+            pos = target = 0; vel = 0;
+            Place();
+        }
+
+        // Уход к выбранному окну, доведённый до ms миллисекунд ровными кадрами, frames штук. start — поза карточки index
+        // в начале ухода; возвращается её поза в конце
+        public Pose StageLeave(int index, double ms, int frames, out Pose start)
+        {
+            Close(cards[selected].Item, null);
+            start = cards[index].From;
+            for (int k = 1; k <= frames; k++) { elapsed = ms * k / frames; Place(); }
+            return cards[index].Now;
+        }
+
+        // Сколько карточек сейчас в Viewport3D (свет не в счёт) и чем покрыты грани карточек
+        public int InScene { get { return viewport.Children.Count - 1; } }
+        public List<ImageBrush> Faces() { return cards.ConvertAll(delegate(FlipCard c) { return c.Brush; }); }
     }
 
     // --flipprobe: свои спрятанные цветные окна, сцена на них (тоже спрятанная), 3 секунды листания, замеры одной строкой
@@ -2218,7 +2309,7 @@ namespace DevTxt.Smena
             catch (Exception e) { line = "flipprobe real: нет — " + e.GetType().Name + ": " + e.Message + sb.ToString(); return 1; }
             finally
             {
-                try { if (flip != null) { flip.Hide(); flip.Close(); } } catch { }
+                try { if (flip != null) { flip.Hide(); flip.Closable = true; flip.Close(); } } catch { }
             }
         }
 
@@ -2515,7 +2606,7 @@ namespace DevTxt.Smena
             finally
             {
                 if (blink != null) blink.Stop();
-                try { if (flip != null) { flip.Hide(); flip.Close(); } } catch { }
+                try { if (flip != null) { flip.Hide(); flip.Closable = true; flip.Close(); } } catch { }
                 foreach (Window win in wins) { try { win.Close(); } catch { } }
             }
         }

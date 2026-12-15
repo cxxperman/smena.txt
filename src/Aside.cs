@@ -59,8 +59,32 @@ namespace DevTxt.Smena
 
         static readonly object gate = new object();
         static readonly Stopwatch clock = Stopwatch.StartNew();
-        static Dictionary<uint, string> map = new Dictionary<uint, string>();
+        // Снимок после того, как попал сюда, не меняется (Take каждый раз собирает новый) — читать его можно без замка
+        static volatile Dictionary<uint, string> map = new Dictionary<uint, string>();
         static double mapAt = -1e9;
+
+        // Поток перехватчика клавиш (Hook.cs) отмечает себя здесь: на нём имя берётся только из готового снимка, без
+        // нового снимка и без замка. Снимок перебирает все процессы системы; в перехватчике он тормозил бы клавиатуру
+        // во всей системе, а за долгий ответ Windows молча снимает перехватчик.
+        [ThreadStatic] static bool cacheOnly;
+        public static void CacheOnlyHere() { cacheOnly = true; }
+
+        // f на время вызова — с именами только из готового снимка, в любом потоке. Для вопросов под замком KeyMachine:
+        // его ждёт перехватчик, и снимок в потоке окна (сообщение моста, Bridge) задержал бы клавиатуру так же
+        public static bool FromCache(Func<bool> f)
+        {
+            bool was = cacheOnly;
+            cacheOnly = true;
+            try { return f(); }
+            finally { cacheOnly = was; }
+        }
+
+        // Имя процесса только из последнего снимка — без нового снимка и без замка; "" — в снимке его нет
+        public static string Cached(uint pid)
+        {
+            string name;
+            return map.TryGetValue(pid, out name) ? name : "";
+        }
 
         // Подмена списка запущенных процессов — только в --asideprobe и --headless (ставит Program): иначе не действует.
         // FakeList задаёт сама проба; SMENA_FAKE_PROCS — имена через запятую или путь к файлу с ними (читается при каждом опросе).
@@ -104,8 +128,10 @@ namespace DevTxt.Smena
         }
 
         // Имя процесса по номеру — из последнего снимка; нет в нём — снимок заново (не чаще FreshMs). "" — не узнать.
+        // В потоке перехватчика (CacheOnlyHere) и внутри FromCache — только из последнего снимка.
         public static string NameOf(uint pid)
         {
+            if (cacheOnly) return Cached(pid);
             string name;
             lock (gate)
             {
@@ -128,8 +154,8 @@ namespace DevTxt.Smena
         static int polling;
 
         public static volatile bool On;               // smena.txt в стороне (читается из любого потока)
-        public static Func<bool> CoreGame;            // core.txt сказал, что идёт игра (core.family.game); в потоке опроса
-        public static Func<bool> Fullscreen = Win.GameFrontAhead;   // впереди игра или окно на весь экран; в потоке опроса
+        public static Func<bool> CoreGame;            // core.txt сказал, что идёт игра (core.family.game); в потоке опроса (и в First)
+        public static Func<bool> Fullscreen = Win.GameFrontAhead;   // впереди игра или окно на весь экран; в потоке опроса (и в First)
         public static Func<IntPtr, bool> FullscreenWindow = Win.GameFront;   // это окно — игра или на весь экран; в потоке окна
         public static event Action Changed;           // вошли, вышли или сменился повод; в потоке окна
         public static int Polls;
@@ -158,27 +184,48 @@ namespace DevTxt.Smena
         // Посмотреть сейчас, не дожидаясь таймера (поменялись настройки, core.family)
         public static void Recheck() { if (timer != null) ThreadPool.QueueUserWorkItem(Poll); }
 
+        // Первое решение — сразу, в потоке окна, без таймера и без очереди окна. Program зовёт его при запуске раньше
+        // перехватчика, моста, слежения за окнами, видеокарты и значков: каждый из них смотрит на On, и если smena.txt
+        // запустили при уже идущей игре, ничего из этого не заработает даже на миг. Дальше решает опрос (Start).
+        // true — в стороне
+        public static bool First()
+        {
+            try
+            {
+                string running;
+                bool fs, core;
+                Look(out running, out fs, out core);
+                Apply(running, fs, core);
+            }
+            catch { }
+            return On;
+        }
+
         static void Poll(object state)
         {
             if (Interlocked.Exchange(ref polling, 1) == 1) return;
             try
             {
-                bool games = Prefs.Games;
-                string running = null;
-                bool fs = false, core = false;
-                // Настройка выключена — ни снимков, ни вопросов: всё это нужно только ради неё
-                if (games)
-                {
-                    running = Games.Running(Procs.Running(), Prefs.Extra);
-                    try { fs = Fullscreen != null && Fullscreen(); } catch { }
-                    try { core = CoreGame != null && CoreGame(); } catch { }
-                }
+                string running;
+                bool fs, core;
+                Look(out running, out fs, out core);
                 Interlocked.Increment(ref Polls);
                 Dispatcher d = ui;
                 if (d != null) d.BeginInvoke(new Action(delegate { Apply(running, fs, core); }));
             }
             catch { }
             finally { Interlocked.Exchange(ref polling, 0); }
+        }
+
+        // Что сейчас: античит или игра среди процессов, впереди игра или окно на весь экран, core.txt говорит «идёт игра».
+        // Настройка выключена — ни снимков, ни вопросов: всё это нужно только ради неё
+        static void Look(out string running, out bool fs, out bool core)
+        {
+            running = null; fs = false; core = false;
+            if (!Prefs.Games) return;
+            running = Games.Running(Procs.Running(), Prefs.Extra);
+            try { fs = Fullscreen != null && Fullscreen(); } catch { }
+            try { core = CoreGame != null && CoreGame(); } catch { }
         }
 
         // В потоке окна
@@ -189,9 +236,17 @@ namespace DevTxt.Smena
             bool now = watch.Update(Prefs.Games, running, fullscreen, core, clock.Elapsed.TotalMilliseconds);
             if (now == was && watch.Reason == before) return;
             On = now;
-            if (now != was) Journal.Write(now ? "В стороне: " + Logic.AsideText(watch.Reason) + (watch.What.Length > 0 ? " (" + watch.What + ")" : "") + ". Alt+Tab системный" : "Игра закончилась: Alt+Tab снова открывает smena.txt");
+            if (now != was) Journal.Write(now ? "В стороне: " + Logic.AsideText(watch.Reason) + (watch.What.Length > 0 ? " (" + watch.What + ")" : "") + ". Alt+Tab системный" : LeaveNote(Prefs.Games, Prefs.Replace, Prefs.Paused, before));
             Action h = Changed;
             if (h != null) h();
+        }
+
+        // Строка журнала о выходе из стороны: почему вышли (настройку выключили или повода больше нет — какого)
+        // и чей теперь Alt+Tab. «Игра закончилась» не годится: повод мог быть и видео на весь экран
+        public static string LeaveNote(bool games, bool replace, bool paused, AsideReason before)
+        {
+            string why = !games ? "«Не вмешиваться в играх» выключено" : "был повод: " + Logic.AsideText(before).ToLowerInvariant();
+            return "Больше не в стороне (" + why + "). " + (replace && !paused ? "Alt+Tab снова открывает smena.txt" : "Alt+Tab остаётся системным");
         }
 
         // Впереди новое окно (Win.Watch, в потоке окна): на весь экран — в сторону сразу, не дожидаясь опроса

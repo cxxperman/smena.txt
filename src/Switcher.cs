@@ -145,6 +145,13 @@ namespace DevTxt.Smena
             panelHost.Children.Add(glow);
             panelHost.Children.Add(glass);
             panelHost.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };   // щелчок по панели мимо карточек ничего не делает
+            // Колёсико над панелью прокручивает ряды, когда все не помещаются: до окон в скрытых рядах можно дотянуться мышью
+            panelHost.MouseWheel += delegate(object s, MouseWheelEventArgs e)
+            {
+                if (!session.Open || !revealed || flipping || rows <= visibleRows || e.Delta == 0) return;
+                e.Handled = true;
+                try { Wheel(e.Delta); } catch { Abort(); throw; }
+            };
             root.Children.Add(panelHost);
 
             highlight = new Border
@@ -187,6 +194,15 @@ namespace DevTxt.Smena
                 Handle(a, gen);
             };
             Deactivated += delegate { if (session.Open && sticky && IsVisible) Cancel(); };
+            // Alt+F4 при показе командой (окно тогда в фокусе) или чужой WM_CLOSE: окно не закрывается насовсем — иначе
+            // каждый следующий показ падал бы на Show() закрытого окна. Показ отменяется; закрывается окно только вместе
+            // с программой. Ошибку наружу не пускаем: исключение из Closing WPF доводит до закрытия окна
+            Closing += delegate(object s, System.ComponentModel.CancelEventArgs e)
+            {
+                if (Program.Quitting) return;
+                e.Cancel = true;
+                try { if (session.Open) Cancel(); else if (IsVisible) Hide(); } catch { Abort(); }
+            };
         }
 
         // Создаёт окно Windows, не показывая его: к первому Alt+Tab всё готово
@@ -213,9 +229,13 @@ namespace DevTxt.Smena
             flip.Cancelled = delegate { Cancel(); };
             flip.Keyed = delegate(KeyAction a) { Handle(a, gen); };
             flip.Failed = Abort;
+            // Alt+F4 в окне сцены ловит сама сцена (FlipView): показ отменяется через Cancelled, уход доигрывает
             // Устройства видеокарты заводятся заранее, если объёмный вид уже выбран: первый Alt+Tab их не ждёт
             if (!demo && Prefs.Is3D(Prefs.View) && !Aside.On) WarmGpu();
             Prefs.Changed += delegate { if (!demo && Prefs.Is3D(Prefs.View) && !Aside.On) WarmGpu(); };
+            // Запустили при идущей игре (Aside.First) — видеокарта здесь не заводилась: заводится в простое, как только
+            // smena.txt вышла из стороны, тоже до первого Alt+Tab
+            Aside.Changed += delegate { if (!Aside.On) MendGpuLater(); };
         }
 
         // Порог показа прошёл: Alt ещё держат — показ, отпустили — просто переключение
@@ -264,11 +284,15 @@ namespace DevTxt.Smena
             Abort();
             flipping = false; awaiting = false; revealed = false;
             if (machine != null) { machine.End(); machine.Resume(); }
+            // Окно-приёмник для мода сторож убирал (StallGuard.Step) — снова, если smena.txt готова принять Alt+Tab
+            Bridge.Sync();
         }
 
         // Есть ли захват на самом деле (с видеокартой); если не так, как думали, — страница настроек узнает
         bool WarmGpu()
         {
+            // Только между показами: потерянная видеокарта заводится заново, а не ломает объёмные виды до перезапуска
+            if (!session.Open && (flip == null || !flip.Busy)) Capture.Recover();
             bool ok = Capture.Available;
             if (ok) CaptureItems.Start();   // поток объектов захвата и фабрика — тоже заранее
             if (AppHub.FlipAvailable != ok) { AppHub.FlipAvailable = ok; AppHub.Publish(); }
@@ -359,6 +383,9 @@ namespace DevTxt.Smena
         {
             bool fgFirst = true;
             if (Aside.On && !demo) return false;
+            // Чтобы программа под нами не открыла меню, когда Alt отпустят, — сразу, до списка окон и подготовки сцены:
+            // быстрый Alt+Tab отпускает Alt раньше, чем они готовы. Игре своих нажатий не посылаем
+            if (!stay && !headless && (demo || !Win.GameAhead())) Win.SendMask();
             // Прошлая стопка ещё доигрывает уход — обрываем его сразу, новый показ важнее
             if (flip != null && flip.Busy) flip.Hide();
             if (!demo && !headless) Marks.Begin(stay ? "sticky" : "alttab");
@@ -396,8 +423,6 @@ namespace DevTxt.Smena
             if (sticky) Reveal();
             else
             {
-                // Чтобы программа под нами не открыла меню, когда Alt отпустят. Игре своих нажатий не посылаем
-                if (demo || !Win.GameAhead()) Win.SendMask();
                 altWatch.Start();
                 revealTimer.Start();
                 if (flipping)
@@ -529,14 +554,32 @@ namespace DevTxt.Smena
             Done();
         }
 
-        void Done() { if (Finished != null) Finished(); }
+        void Done() { MendGpuLater(); if (Finished != null) Finished(); }
+
+        // Показ кончился — видеокарта чинится в простое: потерянная заводится заново (Capture.Recover в WarmGpu), не
+        // заведённая пробуется снова (Capture.Retry). Следующий Alt+Tab новых устройств не ждёт: в OpenView они заводились бы
+        // уже под сторожем, и дольше StallWatch.TripMs показ отдал бы Alt+Tab Windows. WarmGpu в OpenView — запасной путь.
+        void MendGpuLater()
+        {
+            if (demo || headless || flip == null) return;
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(MendGpu));
+        }
+
+        void MendGpu()
+        {
+            // Уже идёт новый показ — он позвал WarmGpu сам; объёмный вид не выбран или smena.txt в стороне — видеокарта не нужна
+            if (session.Open || flip.Busy || !Prefs.Is3D(Prefs.View) || Aside.On) return;
+            Capture.Retry();
+            WarmGpu();
+        }
 
         // Закрывает окно с карточки (Delete или щелчок колёсиком) и убирает карточку; показ продолжается
         void CloseCard(int at)
         {
             if (!session.Open || at < 0 || at >= items.Count) return;
             WinItem w = items[at];
-            if (!w.Fake && !demo && !headless) Win.Close(w.Hwnd);
+            // Windows не передала просьбу (окно программы с правами администратора): окно открыто — карточка остаётся
+            if (!w.Fake && !demo && !headless && !Win.Close(w.Hwnd)) return;
             items.RemoveAt(at);
             if (items.Count > 0) Measure(viewW, viewH);
             if (flipping) cols = Math.Max(1, items.Count);
@@ -717,7 +760,8 @@ namespace DevTxt.Smena
                 bool on = i == sel;
                 Card c = cards[i];
                 c.Title.Foreground = on ? Ui.Label : Ui.Label2;
-                if (on) c.Hover.Background = Brushes.Transparent;
+                // Заливка под мышью — у карточки под курсором, если она не выбрана: выбор ушёл с неё — заливка вернулась
+                c.Hover.Background = !on && c.Root.IsMouseOver ? Ui.Fill : Brushes.Transparent;
             }
             firstRow = Layout.Scroll(firstRow, sel / cols, visibleRows, rows);
             tx = (sel % cols) * (cardW + Layout.Gap) - Layout.Grow;
@@ -747,6 +791,23 @@ namespace DevTxt.Smena
                 double track = viewport.Height - 2 * Layout.Margin, max = (rows - visibleRows) * (cardH + Layout.Gap);
                 Canvas.SetTop(scrollMark, Layout.Margin + (track - scrollMark.Height) * Math.Max(0, Math.Min(1, sy / max)));
             }
+        }
+
+        // Шаг колёсика: ряды сдвигаются на один, выбор остаётся прежним (выбранное окно может уйти за край — стрелки его вернут)
+        void Wheel(int delta)
+        {
+            int to = WheelRow(firstRow, delta, rows, visibleRows);
+            if (to == firstRow) return;
+            firstRow = to;
+            tsy = firstRow * (cardH + Layout.Gap);
+            if (snap) { sy = tsy; svy = 0; Place(); root.UpdateLayout(); SyncThumbs(true); }
+            else StartTicking();   // ряды доедут пружиной, места превью пересчитываются в кадрах
+        }
+
+        // Первый видимый ряд после шага колёсика: delta больше нуля — вверх, меньше — вниз; за края не уходит
+        internal static int WheelRow(int first, int delta, int rows, int visible)
+        {
+            return Math.Max(0, Math.Min(first - Math.Sign(delta), Math.Max(0, rows - visible)));
         }
 
         void StartTicking()

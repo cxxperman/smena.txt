@@ -186,21 +186,28 @@ namespace DevTxt.Smena
         // Работают ли сочетания клавиш (для страницы «Клавиши» в core.txt)
         public static bool KeysOn(bool replace, bool paused, bool aside) { return replace && !paused && !aside; }
 
+        // Прячет ли окно нажатия клавиш от перехватчика smena.txt (Win.Elevated). Windows прячет их, только пока впереди окно
+        // с правами выше наших: окно администратора — от smena.txt без повышенных прав. Сама с ними (так и при выключенном
+        // контроле учётных записей: тогда они у всех программ, и у Explorer тоже) — ничьё окно нажатий от неё не прячет
+        public static bool HidesKeys(bool windowElevated, bool selfElevated) { return windowElevated && !selfElevated; }
+
         // ───────── Мост для мода Windhawk (Bridge.cs, mods/devtxt-smena-alt-tab.wh.cpp) ─────────
 
         // Окно-приёмник есть, только пока smena.txt готова принять Alt+Tab. Нет окна — мод оставляет родной Alt+Tab:
         // нажатие, которое мод уже погасил, а мы не приняли, было бы потеряно.
         public static bool BridgeOn(bool replace, bool paused, bool aside) { return replace && !paused && !aside; }
 
-        public const int BridgeVersion = 1;                                  // версия договора (lParam)
+        // Версия договора (lParam). 2 — мод ждёт ответа (SendMessageTimeout): 1 — нажатие наше, иначе родной Alt+Tab
+        // (Bridge.Receive). 1 — прежний мод: PostMessage, ответа не ждёт; его сообщения тоже принимаются
+        public const int BridgeVersion = 2, BridgeVersionPost = 1;
         public const int ModAlt = 1, ModControl = 2, ModShift = 4, ModWin = 8;   // MOD_* из WM_HOTKEY (wParam)
 
-        // Разбор сообщения моста. true — это Alt+Tab нашей версии договора; shift — назад; other — зажат Ctrl
+        // Разбор сообщения моста. true — это Alt+Tab версии договора 2 или 1; shift — назад; other — зажат Ctrl
         // (такое сочетание KeyMachine, как и у перехватчика, не открывает)
         public static bool BridgeParse(long w, long l, out bool shift, out bool other)
         {
             shift = false; other = false;
-            if (l != BridgeVersion) return false;
+            if (l != BridgeVersion && l != BridgeVersionPost) return false;
             if ((w & ModAlt) == 0 || (w & ModWin) != 0) return false;
             shift = (w & ModShift) != 0;
             other = (w & ModControl) != 0;
@@ -471,12 +478,24 @@ namespace DevTxt.Smena
         const int Max = 256;
         readonly List<IntPtr> order = new List<IntPtr>();   // от недавнего к давнему
 
+        // Есть ли ещё окно (в Win — IsWindow); null — не проверять. Закрытые окна забываются, когда списком пользуются
+        // (Touch, Sort): номер закрытого окна Windows может отдать новому, и оно встало бы на его место в порядке
+        public Func<IntPtr, bool> Alive;
+
+        // Под замком order
+        void Prune()
+        {
+            Func<IntPtr, bool> alive = Alive;
+            if (alive != null) order.RemoveAll(delegate(IntPtr h) { return !alive(h); });
+        }
+
         // Окно вышло вперёд
         public void Touch(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return;
             lock (order)
             {
+                Prune();
                 order.Remove(hwnd);
                 order.Insert(0, hwnd);
                 if (order.Count > Max) order.RemoveAt(order.Count - 1);
@@ -495,6 +514,7 @@ namespace DevTxt.Smena
             var seen = new List<WinItem>();
             lock (order)
             {
+                Prune();
                 foreach (IntPtr h in order)
                 {
                     WinItem w = list.Find(delegate(WinItem x) { return x.Hwnd == h; });
@@ -593,6 +613,7 @@ namespace DevTxt.Smena
         readonly bool[] eaten = new bool[256];   // нажатие проглочено — отпускание проглатывается тоже
         bool active, sticky;
         bool passing;                            // поток окна завис (Pass): все клавиши идут мимо нас, до Resume
+        bool yielded;                            // это удержание Alt — системного переключателя (Yield), до отпускания Alt
         int generation;                          // номер переключения: растёт с каждым новым Alt+Tab и показом командой
 
         public const int TabScan = 0x0F;
@@ -615,7 +636,8 @@ namespace DevTxt.Smena
         // Нажатие пришло сообщением моста: тот же разбор, что у перехватчика для «Tab нажат при зажатом Alt»
         // (с Shift — назад). false — это эхо Tab, который перехватчик только что обработал сам (Logic.BridgeEcho):
         // ничего не делаем. Отпускания Tab от моста не будет — поэтому «проглочено» для Tab не запоминается.
-        public bool FromBridge(bool shift, bool other, out KeyAction action, out int gen)
+        // post — как у Key: действие уходит потоку окна ещё под замком
+        public bool FromBridge(bool shift, bool other, out KeyAction action, out int gen, Action<KeyAction, int> post = null)
         {
             lock (gate)
             {
@@ -625,6 +647,7 @@ namespace DevTxt.Smena
                 bridging = true;
                 try { Key(Tab, TabScan, true, true, shift, other, out action, out gen); }
                 finally { bridging = false; eaten[Tab] = false; }
+                if (post != null && action != KeyAction.None) post(action, gen);
                 return true;
             }
         }
@@ -641,8 +664,9 @@ namespace DevTxt.Smena
 
         public int Generation { get { lock (gate) return generation; } }
 
-        // Перехватчик снят: что бы ни шло, оно закончено
-        public void End() { lock (gate) { active = false; sticky = false; } }
+        // Перехватчик снят: что бы ни шло, оно закончено. Отпускания проглоченных нажатий сюда уже не придут —
+        // их признаки «проглочено» снимаются, чтобы потом не проглотить чужое отпускание
+        public void End() { lock (gate) { active = false; sticky = false; Array.Clear(eaten, 0, eaten.Length); } }
 
         // Показ номер gen закрыт не клавишей: щелчком, потерей Alt, ошибкой. Окно узнаёт об этом позже перехватчика,
         // и к тому времени человек мог уже начать следующий Alt+Tab — опоздавшее «закончено» его не трогает.
@@ -661,6 +685,18 @@ namespace DevTxt.Smena
 
         public bool Passing { get { lock (gate) return passing; } }
 
+        // Системный переключатель открылся при зажатом Alt (мост отказал моду, опоздав с ответом, или Windows открыла
+        // его сама): до отпускания Alt переключение ведёт он — Alt+Tab и Alt+` идут мимо нас. Иначе следующий Tab открыл
+        // бы smena.txt поверх него, и на отпускании Alt переключились бы оба, каждый к своему окну. Открытый показ
+        // это не трогает
+        public void Yield() { lock (gate) yielded = true; }
+
+        public bool Yielded { get { lock (gate) return yielded; } }
+
+        // Alt отпущен, а перехватчик отпускания не видел (впереди окно администратора, перехватчик снят): это заметил
+        // опрос клавиш (Bridge). Удержание Alt кончилось — Yield снят
+        public void AltUp() { lock (gate) yielded = false; }
+
         static bool IsAlt(int vk) { return vk == Alt || vk == RAlt - 1 || vk == RAlt; }
         static bool IsModifier(int vk) { return vk == Shift || vk == Ctrl || vk == Alt || vk == LWin || vk == RWin || (vk >= LShift && vk <= RAlt); }
 
@@ -673,13 +709,29 @@ namespace DevTxt.Smena
         // shift — зажат ли Shift; other — зажат Ctrl или Win (тогда сочетание не наше).
         // Возвращает true — клавишу проглотить; action — что сделать переключателю; gen — к какому переключению
         // это действие относится (с этим номером окно потом зовёт End).
-        public bool Key(int vk, int scan, bool down, bool alt, bool shift, bool other, out KeyAction action, out int gen)
+        // post — отдать действие потоку окна (только BeginInvoke, без ожиданий). Зовётся ещё под замком: действия
+        // перехватчика и моста (FromBridge) встают в очередь окна в том порядке, в каком KeyMachine их решила.
+        // Иначе, например, Commit перехватчика мог обогнать Open моста, и показ открылся бы после отпускания Alt
+        public bool Key(int vk, int scan, bool down, bool alt, bool shift, bool other, out KeyAction action, out int gen, Action<KeyAction, int> post = null)
+        {
+            lock (gate)
+            {
+                bool eat = Decide(vk, scan, down, alt, shift, other, out action, out gen);
+                if (post != null && action != KeyAction.None) post(action, gen);
+                return eat;
+            }
+        }
+
+        bool Decide(int vk, int scan, bool down, bool alt, bool shift, bool other, out KeyAction action, out int gen)
         {
             action = KeyAction.None;
             vk &= 0xFF;
             lock (gate)
             {
                 gen = generation;
+                // Удержание Alt кончилось: Alt отпущен или нажата клавиша без Alt — системному переключателю (Yield) оно
+                // больше не принадлежит
+                if (down ? !alt && !IsAlt(vk) : IsAlt(vk)) yielded = false;
                 if (passing) return false;
                 if (!down)
                 {
@@ -690,6 +742,10 @@ namespace DevTxt.Smena
                     return was;
                 }
 
+                // Новое нажатие: прежний признак «проглочено» к нему не относится. Он остаётся, если отпускание прошло
+                // мимо перехватчика (его сняли посреди нажатия), — и тогда проглотилось бы отпускание этого, не нашего
+                // нажатия, а клавиша для Windows и программ осталась бы зажатой
+                eaten[vk] = false;
                 bool tab = vk == Tab, grave = scan == GraveScan && !IsModifier(vk) && !tab;
                 if (sticky)
                 {
@@ -723,6 +779,8 @@ namespace DevTxt.Smena
                 else
                 {
                     if (!alt || other || !(tab || grave)) return false;
+                    // Это удержание Alt — системного переключателя: ни показа, ни Defer — Tab идёт ему
+                    if (yielded) return false;
                     if (grave && !SameApp()) return false;
                     if (LeaveAlone()) return false;
                     // Мод на месте: открывающий Tab идёт дальше, к Explorer и моду (Logic.PassToMod). Ждём его сообщения
@@ -1631,6 +1689,9 @@ namespace DevTxt.Smena
             return m.Success ? m.Groups[1].Value : null;
         }
 
+        // Картинки, которые годятся для значка; остальное рядом с логотипом («Logo.png.bak», «Logo.xml») не берётся
+        static readonly string[] Images = { ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".ico" };
+
         // Из файлов «Logo.scale-200.png», «Logo.targetsize-48_altform-unplated.png»… выбирает лучший для значка
         public static string Pick(string logo, string[] files)
         {
@@ -1642,6 +1703,7 @@ namespace DevTxt.Smena
             {
                 string name = System.IO.Path.GetFileName(f).ToLowerInvariant();
                 if (!name.StartsWith(stem + ".") || name.Contains("contrast-")) continue;
+                if (Array.IndexOf(Images, System.IO.Path.GetExtension(name)) < 0) continue;
                 int score = 1;
                 var size = System.Text.RegularExpressions.Regex.Match(name, "targetsize-(\\d+)");
                 var zoom = System.Text.RegularExpressions.Regex.Match(name, "scale-(\\d+)");

@@ -37,6 +37,7 @@ namespace DevTxt.Smena
         static KeyMachine machine;
         static Dispatcher ui;
         static Action<KeyAction, int> act;   // действие и номер переключения, к которому оно относится
+        static readonly Action<KeyAction, int> post = Post;
 
         public static bool Allowed;   // false — перехватчик не ставится никогда (--no-hook, --headless, --demo, проверки)
         // Только --asideprobe: вместо перехватчика — заглушка с тем же порядком установки и снятия, клавиатура не трогается
@@ -81,10 +82,14 @@ namespace DevTxt.Smena
                 {
                     System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(typeof(Hook).GetMethod("Callback", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static).MethodHandle);
                     System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(typeof(KeyMachine).GetMethod("Key").MethodHandle);
+                    System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(typeof(KeyMachine).GetMethod("Decide", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).MethodHandle);
+                    System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(typeof(Hook).GetMethod("Post", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static).MethodHandle);
                 }
                 catch { }
                 thread = new Thread(delegate()
                 {
+                    // «Впереди игра?» (KeyMachine.LeaveAlone) спрашивает имя процесса — здесь только из готового снимка
+                    Procs.CacheOnlyHere();
                     threadId = GetCurrentThreadId();
                     handle = SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(null), 0);
                     ready.Set();
@@ -160,13 +165,15 @@ namespace DevTxt.Smena
                         }
                         KeyAction action;
                         int gen;
-                        bool eat = machine.Key(vk, scan, down, (flags & LLKHF_ALTDOWN) != 0, shift, other, out action, out gen);
+                        // Действие уходит потоку окна ещё под замком KeyMachine (Post): в том порядке, в каком решено, —
+                        // и относительно действий моста (Bridge.Receive)
+                        bool eat = machine.Key(vk, scan, down, (flags & LLKHF_ALTDOWN) != 0, shift, other, out action, out gen, post);
                         if (action != KeyAction.None)
                         {
-                            // Сначала — сторожу: теперь поток окна должен ответить (если он завис, клавиши пойдут мимо нас)
+                            // И сторожу: теперь поток окна должен ответить (если он завис, клавиши пойдут мимо нас). Вне
+                            // замка KeyMachine: сторож при срабатывании берёт свой замок, а под ним — замок KeyMachine (Pass)
                             Action p = Posting;
                             if (p != null) p();
-                            ui.BeginInvoke(DispatcherPriority.Send, act, action, gen);
                         }
                         if (eat) return new IntPtr(1);
                     }
@@ -175,5 +182,8 @@ namespace DevTxt.Smena
             catch { }   // что бы ни случилось, клавиша уходит дальше
             return CallNextHookEx(IntPtr.Zero, code, w, l);
         }
+
+        // Действие — потоку окна, без ожидания. Зовётся под замком KeyMachine (Key)
+        static void Post(KeyAction a, int g) { ui.BeginInvoke(DispatcherPriority.Send, act, a, g); }
     }
 }

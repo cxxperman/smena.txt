@@ -300,18 +300,52 @@ namespace DevTxt.Smena
     // Запуск вместе с Windows: значение «Smena» в HKCU\…\Run, как у dock.txt и kapsula.txt. Путь — в кавычках: по имени
     // файла в нём core.txt находит запись и переносит её, когда программа переезжает. Пока Live выключен (--demo, --shot,
     // --selftest, --headless, пробы), реестр не трогается совсем: переключатель живёт только в памяти.
+    // Включён — только если Windows правда запустит программу: запись в Run есть, файл по её пути на месте и запуск не
+    // выключен в диспетчере задач или в «Параметрах» (там Windows ставит флаг в StartupApproved\Run, а Run не трогает).
     static class Autostart
     {
         public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Name = Program.Name;
+        public const string ApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
         public static bool Live;
         static bool memory;
 
         public static string Command(string exe) { return "\"" + exe + "\""; }
 
+        // Путь к программе из команды в Run: в кавычках — до закрывающей кавычки, без кавычек — до «.exe» включительно
+        public static string ExeOf(string command)
+        {
+            string c = (command ?? "").Trim();
+            if (c.StartsWith("\""))
+            {
+                int end = c.IndexOf('"', 1);
+                return end < 0 ? c.Substring(1) : c.Substring(1, end - 1);
+            }
+            int exe = c.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+            return exe < 0 ? c : c.Substring(0, exe + 4);
+        }
+
+        // Выключено в диспетчере задач или в «Параметрах»: первый байт значения в StartupApproved\Run нечётный (03, 07)
+        public static bool Disabled(byte[] approved) { return approved != null && approved.Length > 0 && (approved[0] & 1) != 0; }
+
+        // Запустит ли Windows программу при входе: command — значение в Run (null — его нет), approved — в StartupApproved\Run
+        public static bool On(string command, byte[] approved, Func<string, bool> exists)
+        {
+            if (string.IsNullOrEmpty(command) || Disabled(approved)) return false;
+            string exe = ExeOf(command);
+            return exe.Length > 0 && exists(Environment.ExpandEnvironmentVariables(exe));
+        }
+
         public static bool IsOn()
         {
             if (!Live) return memory;
-            try { using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue(Name) != null; }
+            try
+            {
+                string command = null;
+                byte[] approved = null;
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey)) if (k != null) command = k.GetValue(Name) as string;
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(ApprovedKey)) if (k != null) approved = k.GetValue(Name) as byte[];
+                return On(command, approved, System.IO.File.Exists);
+            }
             catch { return false; }
         }
 
@@ -326,6 +360,9 @@ namespace DevTxt.Smena
                     if (on) k.SetValue(Name, Command(System.Reflection.Assembly.GetExecutingAssembly().Location));
                     else k.DeleteValue(Name, false);
                 }
+                // Флаг «выключено» из диспетчера задач снимается и при включении, и при выключении: без флага Windows
+                // запускает то, что есть в Run, а старый флаг не мешает включить снова
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(ApprovedKey, true)) if (k != null) k.DeleteValue(Name, false);
             }
             catch { }
         }

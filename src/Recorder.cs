@@ -68,7 +68,7 @@ namespace DevTxt.Smena
         // Выдуманные обои: тёмная основа, по ней сине-фиолетовый градиент и розоватое свечение снизу справа
         public static Grid Wallpaper()
         {
-            var g = new Grid { Background = new SolidColorBrush(Tokens.Dark.Surface), IsHitTestVisible = false };
+            var g = new Grid { Background = new SolidColorBrush(Tokens.Dark.Surface), IsHitTestVisible = false };   // audit:ok — выдуманные обои для записи, тёмные при любой теме
             g.Children.Add(new Border { Background = new LinearGradientBrush(Ui.Alpha(Tokens.Palette.Blue, 0.62), Ui.Alpha(Tokens.Palette.Purple, 0.62), 20) });
             var glow = new RadialGradientBrush(Ui.Alpha(Tokens.Palette.Pink, 0.38), Ui.Alpha(Tokens.Palette.Pink, 0)) { Center = new Point(0.82, 1.05), GradientOrigin = new Point(0.82, 1.05), RadiusX = 0.55, RadiusY = 0.9 };
             g.Children.Add(new Border { Background = glow });

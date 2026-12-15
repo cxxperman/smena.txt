@@ -7,7 +7,12 @@
 // Договор с модом (менять только вместе с ним):
 //   окно верхнего уровня класса ClassName, скрытое, никогда не показывается (его находит FindWindow);
 //   сообщение RegisterWindowMessage(MessageName); wParam — модификаторы MOD_* (Alt 1, Ctrl 2, Shift 4),
-//   lParam — версия договора (Logic.BridgeVersion, другую не принимаем);
+//   lParam — версия договора (Logic.BridgeVersion; от прежнего мода — Logic.BridgeVersionPost, другую не принимаем);
+//   версия 2: мод шлёт SendMessageTimeout, ждёт ответа не дольше 100 мс и гасит системный Alt+Tab, только если ответ 1 —
+//   нажатие мы взяли (Receive). Отказ, нет ответа, окно зависло — открывается системный переключатель. Поэтому окно
+//   живёт в своём потоке (Own): поток окна переключателя бывает занят сотни мс или висит (StallGuard). В старшем слове
+//   wParam — младшие 16 бит GetTickCount() в момент отправки (Stamp): сообщение старше StaleMs мод уже не ждёт;
+//   версия 1: PostMessage, ответа мод не ждёт и системный Alt+Tab гасит сразу;
 //   окна нет — мод оставляет родной Alt+Tab. Поэтому окно есть, только пока мы готовы (Logic.BridgeOn);
 //   пока перехват в Explorer стоит, мод держит именованный объект ModName — так мы знаем, что мод на месте.
 // Без мода и без Windhawk всё работает как раньше, через перехватчик.
@@ -31,6 +36,11 @@ namespace DevTxt.Smena
         public const string ModName = @"Local\DevTxt.Smena.AltTab.Mod";
         public const int ModPollMs = 3000;      // как часто смотрим, на месте ли мод (в пуле потоков, не в перехватчике)
         public const int TrustTickMs = 50;      // как часто проверяется срок ModTrust.WaitMs, пока ждём сообщения моста
+        // Сообщение версии 2 старше этого мод, вероятно, уже не ждёт (Stale). Мод ждёт 100 мс, а GetTickCount идёт шагами
+        // около 16 мс: принятое сообщение моложе 96 мс, и ответ успевает
+        public const int StaleMs = 80;
+        public const int AltTickMs = 50;        // как часто поток окна смотрит, отпущен ли Alt, пока Alt+Tab — системного (Yield)
+        public const int RefusedMs = 1000;      // столько после отказа «опоздали» системный переключатель на экране — из-за него
 
         delegate IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
 
@@ -56,20 +66,28 @@ namespace DevTxt.Smena
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr OpenMutex(uint access, bool inherit, string name);
         [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("user32.dll")] static extern bool ReplyMessage(IntPtr result);
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+        [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token, int cls, out int value, int size, out int length);
 
         const uint WS_POPUP = 0x80000000, MSGFLT_ALLOW = 1, SYNCHRONIZE = 0x00100000;
         const int ERROR_CLASS_ALREADY_EXISTS = 1410;
 
         static readonly WndProc proc = Proc;   // ссылка хранится, чтобы сборщик мусора не убрал её из-под Windows
+        static readonly Action<KeyAction, int> post = Post;
         static volatile IntPtr hwnd;
         static uint message;
         static string registered;
         static KeyMachine machine;
         static Dispatcher ui;
+        static Dispatcher own;                 // поток окна-приёмника (Own)
         static Action<KeyAction, int> act;
-        static DispatcherTimer trustTimer;
+        static DispatcherTimer trustTimer, altTimer;
+        static double altUpSince = -1;         // с какого момента опрос видит Alt отпущенным (altTimer)
         static Timer modTimer;
         static bool announced;
+        static volatile bool refused;
 
         // false — окна-приёмника нет никогда: --demo, --shot, --selftest, --headless, --no-hook и пробы, кроме --bridgeprobe
         public static bool Allowed;
@@ -77,10 +95,32 @@ namespace DevTxt.Smena
         // Мод на месте (объект ModName открывается). Читается в потоке перехватчика — только готовое значение
         public static volatile bool ModPresent;
         public static Func<bool> ModProbe = ModOpens;
-        public static int Received, Ignored, Echoes, Lost;   // для пробы и журнала
+        public static int Received, Ignored, Echoes, Lost, Late;   // для пробы и журнала
+        // Когда приёмник в последний раз отказал моду, опоздав (Environment.TickCount): системный переключатель тогда
+        // открыл мод — перехватчик Windows не снимала
+        public static volatile int RefusedAt;
+        // Зажат ли Alt — для опроса, пока Alt+Tab системного (Yield). В --bridgeprobe подменяется
+        public static Func<bool> AltDown = delegate { return Win.KeyDown(KeyMachine.Alt); };
 
         // Окно-приёмник есть
         public static bool Up { get { return hwnd != IntPtr.Zero; } }
+
+        // Отказ «опоздали» был только что (за RefusedMs до now, Environment.TickCount)
+        public static bool RefusedLately(int now)
+        {
+            int age = unchecked(now - RefusedAt);
+            return refused && age >= 0 && age < RefusedMs;
+        }
+
+        // Отметка времени в сообщении версии 2: младшие 16 бит часов (GetTickCount, Environment.TickCount — одни и те же)
+        // в старшем слове wParam. Модификаторы — в младшем, BridgeParse смотрит только их биты
+        public static long Stamp(int ticks) { return (long)(ticks & 0xFFFF) << 16; }
+
+        // Сколько мс сообщению к моменту now (Environment.TickCount). Счёт по модулю 65536 — переход через ноль не мешает
+        public static int Age(long w, int now) { return unchecked((now - (int)((w >> 16) & 0xFFFF)) & 0xFFFF); }
+
+        // Сообщение версии 2 опоздало: мод его уже, вероятно, не ждёт. У версии 1 отметки нет — не проверяется
+        public static bool Stale(long w, long l, int now) { return l == Logic.BridgeVersion && Age(w, now) > StaleMs; }
 
         // act — что делать с действием KeyMachine, пришедшим от моста (в обычном запуске — Switcher.FromBridge)
         public static void Setup(KeyMachine m, Dispatcher dispatcher, Action<KeyAction, int> handler)
@@ -101,19 +141,80 @@ namespace DevTxt.Smena
             modTimer = new Timer(delegate { bool on; try { on = ModProbe(); } catch { on = false; } ModPresent = on; }, null, 0, ModPollMs);
         }
 
-        // Выход программы: окна нет, опроса нет. В потоке окна.
+        // Выход программы: окна нет, опроса нет, потока окна-приёмника нет. В потоке окна.
         public static void Stop()
         {
             if (modTimer != null) { modTimer.Dispose(); modTimer = null; }
             try { if (trustTimer != null) trustTimer.Stop(); } catch { }
-            Destroy();
+            try { if (altTimer != null) altTimer.Stop(); } catch { }
+            Dispatcher d = own;
+            own = null;
+            if (d != null)
+            {
+                try { d.Invoke(new Action(Destroy)); } catch { }
+                try { d.BeginInvokeShutdown(DispatcherPriority.Normal); } catch { }
+            }
             ModPresent = false;
         }
 
         // Окно есть, только пока smena.txt готова принять Alt+Tab. В потоке окна; зовётся при смене настроек и «в стороне».
+        // Создаётся и убирается окно в своём потоке (Own); к возврату отсюда это уже сделано
         public static void Sync()
         {
-            if (Allowed && Logic.BridgeOn(Prefs.Replace, Prefs.Paused, Aside.On)) Create(); else Destroy();
+            bool on = Allowed && Logic.BridgeOn(Prefs.Replace, Prefs.Paused, Aside.On);
+            Dispatcher d = on ? Own() : own;
+            if (d == null) return;
+            try { d.Invoke(new Action(delegate { if (on) Create(); else Destroy(); })); } catch { }
+        }
+
+        // Сторож потока окна сработал (StallGuard.Step): окна-приёмника нет, пока поток окна не очнётся (Switcher.Recover
+        // зовёт Sync). Мод любой версии окна не найдёт и оставит системный Alt+Tab. Мод версии 1 гасит его, не дожидаясь
+        // ответа, а окно-приёмник в своём потоке вместе с потоком окна не виснет — иначе каждое нажатие терялось бы до
+        // самого выхода программы (StallWatch.KillMs). Из любого потока, без ожиданий; Send — по порядку с Invoke из Sync
+        public static void Suspend()
+        {
+            Dispatcher d = own;
+            if (d == null) return;
+            try { d.BeginInvoke(DispatcherPriority.Send, new Action(Destroy)); } catch { }
+        }
+
+        // Поток окна-приёмника. Свой, а не поток окна переключателя: мод ждёт ответа не дольше 100 мс, а поток окна
+        // бывает занят сотни мс или висит (StallGuard). Здесь только окно-приёмник и решение KeyMachine; действия уходят
+        // потоку окна так же, как у перехватчика.
+        static Dispatcher Own()
+        {
+            if (own != null) return own;
+            // Код ответа компилируется заранее: первое нажатие не ждёт компилятора
+            try
+            {
+                System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(typeof(Bridge).GetMethod("Receive").MethodHandle);
+                System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(typeof(Bridge).GetMethod("Stale").MethodHandle);
+                System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(typeof(KeyMachine).GetMethod("FromBridge").MethodHandle);
+                System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(typeof(Bridge).GetMethod("Post", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static).MethodHandle);
+            }
+            catch { }
+            Dispatcher d = null;
+            var ready = new ManualResetEvent(false);
+            var t = new Thread(delegate()
+            {
+                d = Dispatcher.CurrentDispatcher;
+                ready.Set();
+                Dispatcher.Run();
+            }) { IsBackground = true, Name = "smena bridge", Priority = ThreadPriority.Highest };
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            ready.WaitOne(2000);
+            own = d;
+            return d;
+        }
+
+        // Сама smena.txt запущена с повышенными правами
+        public static bool SelfElevated()
+        {
+            IntPtr token;
+            if (!OpenProcessToken(GetCurrentProcess(), 0x0008, out token)) return false;   // TOKEN_QUERY
+            try { int value, length; return GetTokenInformation(token, 20, out value, 4, out length) && value != 0; }   // TokenElevation
+            finally { CloseHandle(token); }
         }
 
         static bool ModOpens()
@@ -139,8 +240,9 @@ namespace DevTxt.Smena
             // Окно верхнего уровня (не «только для сообщений»): его должен находить FindWindow. Размер 0, никогда не показывается
             IntPtr h = CreateWindowEx((uint)(Logic.WS_EX_TOOLWINDOW | Logic.WS_EX_NOACTIVATE), Class, Program.Id + ".txt", WS_POPUP, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero);
             if (h == IntPtr.Zero) return;
-            // smena.txt запущена с повышенными правами — сообщение от Explorer всё равно доходит
-            ChangeWindowMessageFilterEx(h, message, MSGFLT_ALLOW, IntPtr.Zero);
+            // smena.txt запущена с повышенными правами — сообщение от Explorer всё равно доходит. Без них фильтр не трогаем:
+            // Explorer и так на нашем уровне, а открытый фильтр пропускал бы сообщение и от процессов с низким уровнем доверия
+            if (SelfElevated()) ChangeWindowMessageFilterEx(h, message, MSGFLT_ALLOW, IntPtr.Zero);
             hwnd = h;
         }
 
@@ -156,32 +258,129 @@ namespace DevTxt.Smena
         {
             if (msg != 0 && msg == message)
             {
-                // Исключение не должно уйти в Windows: показ сбрасывает сам Switcher (Abort), здесь — только не упасть
-                try { Receive(w.ToInt64(), l.ToInt64()); } catch { }
-                return IntPtr.Zero;
+                // Исключение не должно уйти в Windows: показ сбрасывает сам Switcher (Abort), здесь — только не упасть.
+                // Ответ 1 — нажатие наше, 0 — мод оставляет системный Alt+Tab
+                bool taken = false;
+                try { taken = Receive(w.ToInt64(), l.ToInt64()); } catch { }
+                return taken ? new IntPtr(1) : IntPtr.Zero;
             }
             return DefWindowProc(h, msg, w, l);
         }
 
-        // Сообщение моста, в потоке окна
-        static void Receive(long w, long l)
+        // Сообщение моста, в потоке окна-приёмника (проверки зовут напрямую). true — нажатие наше: мод гасит системный
+        // переключатель; false — открывается системный. Мод ждёт ответа не дольше 100 мс, поэтому ответ уходит сразу,
+        // как решено (ReplyMessage): раньше него — только действие для потока окна (BeginInvoke, без ожидания), всё
+        // остальное — после. Сообщение мода версии 1 никто не ждёт: ответ ничего не значит.
+        public static bool Receive(long w, long l)
         {
             bool shift, other;
-            if (!Logic.BridgeParse(w, l, out shift, out other)) { Ignored++; return; }
+            if (!Logic.BridgeParse(w, l, out shift, out other)) { ReplyMessage(IntPtr.Zero); Ignored++; return false; }
             Received++;
-            if (machine == null) return;
-            machine.Trust.Arrived();
-            if (!announced)
+            KeyMachine m = machine;
+            if (m == null) { ReplyMessage(IntPtr.Zero); return false; }
+            m.Trust.Arrived();
+            // Поток приёмника добрался до сообщения поздно (сборка мусора, подкачка памяти после простоя, нагрузка): мод,
+            // вероятно, уже не ждёт и открыл системный переключатель — наш открылся бы поверх. Ответ 0, ничего не делаем,
+            // и до отпускания Alt переключение ведёт системный (Yield): следующий Tab тоже идёт ему, а не открывает наш
+            if (Stale(w, l, Environment.TickCount))
             {
-                announced = true;
-                Journal.Write("Alt+Tab пришёл через мод Windhawk (devtxt-smena-alt-tab): системное сочетание переслано из Explorer. Дальше за запуск эта строка не повторяется");
+                m.Yield();
+                ReplyMessage(IntPtr.Zero);
+                RefusedAt = Environment.TickCount;
+                refused = true;
+                Late++;
+                WatchAlt();
+                return false;
             }
             KeyAction a;
             int g;
-            if (!machine.FromBridge(shift, other, out a, out g)) { Echoes++; return; }
-            // Отказ (LeaveAlone и т. п.) — нажатие теряется: мод уже погасил системный переключатель. Поэтому окно-приёмник
-            // исчезает заранее, когда мы не готовы (Sync)
-            if (a != KeyAction.None && act != null) act(a, g);
+            // Действие уходит потоку окна ещё под замком KeyMachine (Post): действия моста и перехватчика встают в очередь
+            // окна в том порядке, в каком KeyMachine их решила
+            bool fresh = m.FromBridge(shift, other, out a, out g, post);
+            // Эхо — Tab, который перехватчик уже обработал сам: нажатие наше, системный переключатель не нужен
+            bool taken = !fresh || a != KeyAction.None;
+            ReplyMessage(taken ? new IntPtr(1) : IntPtr.Zero);
+            Announce();
+            if (!fresh) { Echoes++; return true; }
+            Dispatcher d = ui;
+            if (taken)
+            {
+                if (act == null) return true;
+                // Как у перехватчика: и сторожу (Hook.Posting — StallGuard.Arm), вне замка KeyMachine. Поток окна завис —
+                // сторож пропускает клавиши мимо нас (Pass), следующее нажатие получает ответ 0, а это действие, очнувшись,
+                // поток отбросит
+                Action p = Hook.Posting;
+                if (p != null) p();
+                return true;
+            }
+            // Отказ: впереди окно на весь экран (LeaveAlone) или поток окна завис (Pass) — мод версии 2 открывает системный
+            // переключатель. Окно стало на весь экран, не сменив переднего (F11, видео, игра из окна): в сторону сразу, не
+            // дожидаясь опроса. Тогда окна-приёмника нет, и мод версии 1, который гасит системный Alt+Tab не дожидаясь
+            // ответа, теряет не больше одного нажатия
+            if (d != null && !m.Passing && !m.Active) d.BeginInvoke(new Action(delegate { Aside.Foreground(Front()); }));
+            return false;
+        }
+
+        // Действие KeyMachine — потоку окна, без ожидания (без потока окна, в проверках, — сразу). Зовётся под замком
+        // KeyMachine (FromBridge)
+        static void Post(KeyAction a, int g)
+        {
+            Action<KeyAction, int> h = act;
+            if (h == null) return;
+            Dispatcher d = ui;
+            if (d != null) d.BeginInvoke(DispatcherPriority.Send, h, a, g); else h(a, g);
+        }
+
+        // Первое сообщение моста за запуск — строка в журнал. Пишет её поток окна (журнал пишет он), в простое: ни ответ
+        // моду, ни действие для переключателя её не ждут
+        static void Announce()
+        {
+            if (announced) return;
+            announced = true;
+            const string line = "Alt+Tab пришёл через мод Windhawk (devtxt-smena-alt-tab): системное сочетание переслано из Explorer. Дальше за запуск эта строка не повторяется";
+            Dispatcher d = ui;
+            if (d == null) { Journal.Write(line); return; }
+            try { d.BeginInvoke(DispatcherPriority.Background, new Action(delegate { Journal.Write(line); })); } catch { }
+        }
+
+        // Системный переключатель открыт при зажатом Alt: до отпускания Alt Alt+Tab — его (KeyMachine.Yield). Из любого
+        // потока
+        public static void Yield()
+        {
+            KeyMachine m = machine;
+            if (m == null) return;
+            m.Yield();
+            WatchAlt();
+        }
+
+        // Пока Alt+Tab — системного (Yield), поток окна раз в AltTickMs смотрит, отпущен ли Alt. Отпускание обычно видит
+        // перехватчик, но не тогда, когда впереди окно администратора или перехватчик снят. Отпущен — только если опрос
+        // видит это AltPoll.GraceMs подряд: пока впереди окно администратора, опрос может показывать Alt отпущенным,
+        // хотя его держат, а системный переключатель, выйдя вперёд, это исправляет
+        static void WatchAlt()
+        {
+            Dispatcher d = ui;
+            if (d == null || machine == null) return;
+            if (!d.CheckAccess()) { try { d.BeginInvoke(new Action(WatchAlt)); } catch { } return; }
+            if (altTimer == null)
+            {
+                altTimer = new DispatcherTimer(DispatcherPriority.Normal, d) { Interval = TimeSpan.FromMilliseconds(AltTickMs) };
+                altTimer.Tick += delegate
+                {
+                    KeyMachine km = machine;
+                    bool held = true;
+                    try { held = AltDown(); } catch { }
+                    if (km == null || !km.Yielded) { altTimer.Stop(); return; }
+                    if (held) { altUpSince = -1; return; }
+                    double now = KeyMachine.Ms;
+                    if (altUpSince < 0) altUpSince = now;
+                    if (now - altUpSince < AltPoll.GraceMs) return;
+                    km.AltUp();
+                    altTimer.Stop();
+                };
+            }
+            altUpSince = -1;
+            altTimer.Start();
         }
 
         // Перехватчик пропустил открывающий Tab в расчёте на мод: следим за сроком ModTrust.WaitMs
@@ -217,14 +416,18 @@ namespace DevTxt.Smena
 
     // --bridgeprobe: проверка приёмника без экрана, без настоящего перехватчика и без мода. Окно-приёмник — с пробным
     // именем класса (Bridge.ProbeClassName: настоящий мод его не найдёт); сообщения шлёт другой поток — FindWindow и
-    // PostMessage, как мод. «Перехватчик» — заглушка: нажатия подаются в тот же KeyMachine.Key, действия уходят в поток
-    // окна так же, как у Hook. Переключатель — без экрана, окна выдуманные. «Мод на месте» подменяется.
+    // PostMessage, как мод версии 1, или SendMessageTimeout с ответом, как мод версии 2. «Перехватчик» — заглушка:
+    // нажатия подаются в тот же KeyMachine.Key, действия уходят в поток окна так же, как у Hook. Переключатель — без
+    // экрана, окна выдуманные. «Мод на месте» подменяется.
     // Настройки на диск не пишутся, реестр и сеть не трогаются. Одна строка итога; код выхода 0 — всё так.
     static class BridgeProbe
     {
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
+
+        const uint SMTO_BLOCK = 0x1, SMTO_ABORTIFHUNG = 0x2;
 
         static int failed, checks;
         static readonly StringBuilder notes = new StringBuilder();
@@ -262,18 +465,31 @@ namespace DevTxt.Smena
                 Action settle = delegate { Thread.Sleep(60); onUi(delegate { }); ui.Invoke(new Action(delegate { }), DispatcherPriority.ApplicationIdle); };
                 Func<IntPtr> find = delegate { return FindWindow(Bridge.ProbeClassName, null); };
                 Func<int, int, bool> post = delegate(int w, int l) { IntPtr h = find(); return h != IntPtr.Zero && PostMessage(h, msg, new IntPtr(w), new IntPtr(l)); };
-                // Заглушка перехватчика: тот же KeyMachine.Key, действие — в поток окна без ожидания, как в Hook.Callback
+                // Как мод версии 2: в старшем слове wParam — отметка времени (ago — на столько мс раньше, чем сейчас), ждём
+                // ответа не дольше 100 мс. -1 — ответа нет
+                Func<int, int, int> sendAgo = delegate(int w, int ago)
+                {
+                    IntPtr h = find(), r;
+                    long stamped = (uint)w | Bridge.Stamp(unchecked(Environment.TickCount - ago));
+                    if (h == IntPtr.Zero || SendMessageTimeout(h, msg, new IntPtr(stamped), new IntPtr(Logic.BridgeVersion), SMTO_BLOCK | SMTO_ABORTIFHUNG, 100, out r) == IntPtr.Zero) return -1;
+                    return r.ToInt32();
+                };
+                Func<int, int> send = delegate(int w) { return sendAgo(w, 0); };
+                // Заглушка перехватчика: тот же KeyMachine.Key, действие — в поток окна без ожидания и под замком KeyMachine,
+                // как в Hook.Callback
                 bool alt = false, shift = false;
+                Action<KeyAction, int> toUi = delegate(KeyAction a, int g) { ui.BeginInvoke(DispatcherPriority.Send, fromHook, a, g); };
                 Func<int, bool, bool> key = delegate(int vk, bool down)
                 {
                     if (vk == KeyMachine.Alt) alt = down;
                     KeyAction a;
                     int g;
-                    bool eat = machine.Key(vk, vk == KeyMachine.Tab ? KeyMachine.TabScan : 0, down, alt, shift, false, out a, out g);
+                    bool eat = machine.Key(vk, vk == KeyMachine.Tab ? KeyMachine.TabScan : 0, down, alt, shift, false, out a, out g, toUi);
                     if (vk == KeyMachine.Shift) shift = down;
-                    if (a != KeyAction.None) ui.BeginInvoke(DispatcherPriority.Send, fromHook, a, g);
                     return eat;
                 };
+                // Опрос «Alt зажат?» (пока Alt+Tab — системного) смотрит на ту же заглушку, а не на настоящую клавиатуру
+                Bridge.AltDown = delegate { return alt; };
                 try
                 {
                     onUi(delegate { sync(); });
@@ -291,7 +507,7 @@ namespace DevTxt.Smena
                     string s3 = seen();
                     Check(s3 == "Prev", "Alt+Shift+Tab — шаг назад (" + s3 + ")");
                     int ignored = Bridge.Ignored;
-                    post(Logic.ModAlt, 2); post(Logic.ModShift, 1); post(Logic.ModAlt | Logic.ModWin, 1); settle();
+                    post(Logic.ModAlt, 3); post(Logic.ModShift, 1); post(Logic.ModAlt | Logic.ModWin, 1); settle();
                     string s4 = seen();
                     Check(s4 == "" && Bridge.Ignored == ignored + 3, "чужая версия договора, без Alt и с Win — не принимаются (" + s4 + ")");
                     // Перехватчик сам обработал Tab при зажатом Alt — сообщение моста сразу за ним — то же нажатие
@@ -323,6 +539,68 @@ namespace DevTxt.Smena
                     Check(find() == IntPtr.Zero, "замена Alt+Tab выключена — окна нет");
                     onUi(delegate { Prefs.Set("replace", true); });
                     Check(find() != IntPtr.Zero, "замена включена — окно есть");
+
+                    // ── Договор 2: мод ждёт ответа. 1 — нажатие наше, 0 — мод оставляет системный Alt+Tab ──
+                    int ans1 = send(Logic.ModAlt); settle();
+                    string got1 = seen();
+                    Check(ans1 == 1 && got1 == "Open" && machine.Active, "Alt+Tab с ожиданием ответа — ответ 1 и показ (" + ans1 + ", " + got1 + ")");
+                    key(KeyMachine.Alt, true); key(KeyMachine.Alt, false); settle(); seen();
+                    int ans2 = send(Logic.ModAlt | Logic.ModControl); settle();
+                    string got2 = seen();
+                    Check(ans2 == 0 && got2 == "" && !machine.Active, "отказ (Ctrl+Alt+Tab) — ответ 0: откроется системный переключатель (" + ans2 + ")");
+                    machine.Pass();
+                    int ans3 = send(Logic.ModAlt); settle();
+                    string got3 = seen();
+                    machine.Resume();
+                    Check(ans3 == 0 && got3 == "", "поток окна завис (Pass) — ответ 0, действия нет (" + ans3 + ")");
+                    // Поток приёмника добрался до сообщения поздно — мод уже не ждёт: ответ 0, показа нет
+                    key(KeyMachine.Alt, true);
+                    int late = Bridge.Late;
+                    int ans5 = sendAgo(Logic.ModAlt, 500); settle();
+                    string got5 = seen();
+                    Check(ans5 == 0 && got5 == "" && !machine.Active && Bridge.Late == late + 1, "сообщение старше " + Bridge.StaleMs + " мс — ответ 0, показа нет (" + ans5 + ", " + got5 + ")");
+                    // Системный переключатель открыт, Alt ещё зажат: следующий Alt+Tab — его, и от моста, и у перехватчика
+                    int ans6 = send(Logic.ModAlt);
+                    bool tabPassed = !key(KeyMachine.Tab, true);
+                    key(KeyMachine.Tab, false); settle();
+                    string got6 = seen();
+                    Check(ans6 == 0 && tabPassed && got6 == "" && !machine.Active, "после опоздавшего, пока Alt зажат, Alt+Tab ведёт системный переключатель: ответ 0, Tab мимо (" + ans6 + ", " + got6 + ")");
+                    key(KeyMachine.Alt, false); settle(); seen();
+                    Check(!machine.Yielded, "Alt отпущен — Alt+Tab снова наш");
+                    // Отпускание Alt прошло мимо перехватчика (впереди окно администратора): его замечает опрос клавиш
+                    key(KeyMachine.Alt, true);
+                    int ans7 = sendAgo(Logic.ModAlt, 500); settle();
+                    bool yielded = machine.Yielded;
+                    alt = false;   // Alt отпущен, а перехватчик этого не видел
+                    Thread.Sleep((int)AltPoll.GraceMs + 4 * Bridge.AltTickMs); settle();
+                    Check(ans7 == 0 && yielded && !machine.Yielded, "отпускание Alt, которого перехватчик не видел, замечает опрос клавиш");
+                    seen();
+                    // Поток окна занят — ответ моду от этого не зависит: окно-приёмник в своём потоке
+                    var busy = new ManualResetEvent(false);
+                    ui.BeginInvoke(new Action(delegate { busy.Set(); Thread.Sleep(400); }));
+                    busy.WaitOne(2000);
+                    var took = Stopwatch.StartNew();
+                    int ans4 = send(Logic.ModAlt);
+                    long tookMs = took.ElapsedMilliseconds;
+                    settle();
+                    string got4 = seen();
+                    Check(ans4 == 1 && tookMs < 100 && got4 == "Open", "поток окна занят — ответ всё равно сразу (" + tookMs + " мс), показ — когда поток освободится (" + got4 + ")");
+                    key(KeyMachine.Alt, true); key(KeyMachine.Alt, false); settle(); seen();
+
+                    // ── Поток окна завис, сторож сработал: окна-приёмника нет — мод любой версии оставляет системный Alt+Tab ──
+                    var guard = new StallGuard(ui, false) { Machine = machine, Busy = delegate { return false; } };
+                    // Как Switcher.Recover: показ сброшен, клавиши снова наши, окно-приёмник — снова
+                    guard.Recovered = delegate(double ms) { machine.End(); machine.Resume(); Bridge.Sync(); };
+                    guard.Arm();
+                    bool ask;
+                    double silent;
+                    guard.Step(0, out ask, out silent);
+                    bool tripped = guard.Step(StallWatch.TripMs, out ask, out silent) == StallStep.Trip;
+                    settle();
+                    Check(tripped && machine.Passing && find() == IntPtr.Zero && !Bridge.Up, "сторож сработал — окна-приёмника нет: мод версии 1 не гасит системный Alt+Tab");
+                    onUi(delegate { guard.Answer(); });
+                    Check(!machine.Passing && find() != IntPtr.Zero && Bridge.Up, "поток окна очнулся — окно-приёмник снова есть");
+                    guard.Stop();
 
                     // ── Мод на месте: перехватчик пропускает открывающий Tab, показ открывает сообщение моста ──
                     Bridge.ModPresent = true;
@@ -375,7 +653,7 @@ namespace DevTxt.Smena
                     Check(r2 == "Open", "и показ открывает сообщение моста (" + r2 + ")");
                     key(KeyMachine.Alt, false); settle(); seen();
 
-                    result = "сообщений моста принято " + Bridge.Received + ", не по договору " + Bridge.Ignored + ", эхо " + Bridge.Echoes + "; доверие к моду снималось " + Bridge.Lost + " раз";
+                    result = "сообщений моста принято " + Bridge.Received + ", не по договору " + Bridge.Ignored + ", эхо " + Bridge.Echoes + ", опоздавших " + Bridge.Late + "; доверие к моду снималось " + Bridge.Lost + " раз";
                 }
                 catch (Exception e) { failed++; notes.Append(" | ошибка: ").Append(e.GetType().Name).Append(": ").Append(e.Message); }
                 finally

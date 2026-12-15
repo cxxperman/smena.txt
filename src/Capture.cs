@@ -40,6 +40,24 @@ namespace DevTxt.Smena
         {
             return Math.Abs(a.R - b.R) <= tolerance && Math.Abs(a.G - b.G) <= tolerance && Math.Abs(a.B - b.B) <= tolerance;
         }
+
+        // Через сколько секунд снова пробовать завести устройства видеокарты, если прошлый раз не вышло
+        // (при входе в Windows видеокарта бывает ещё не готова, драйвер ставится, идёт сеанс RDP)
+        public const double GpuRetryS = 30;
+
+        // Заводить ли устройства видеокарты сейчас: ещё не пробовали — да; заведены — нет; не завелись — не раньше чем через GpuRetryS
+        public static bool TryGpu(bool tried, bool have, double sinceS)
+        {
+            return !tried || (!have && sinceS >= GpuRetryS);
+        }
+
+        // Ответ IDirect3DDevice9Ex::CheckDeviceState: устройство удалено или зависло — его заводят заново.
+        // Занятое или сменившее режим окно, нехватка памяти и потеря «пока» (D3DERR_DEVICELOST) поводом не считаются.
+        public static bool Lost9(int hr)
+        {
+            return hr == D3DErrDeviceRemoved || hr == D3DErrDeviceHung;
+        }
+        const int D3DErrDeviceRemoved = unchecked((int)0x88760870), D3DErrDeviceHung = unchecked((int)0x88760874);
     }
 
     // COM без описаний интерфейсов: метод берётся из таблицы объекта по номеру
@@ -63,7 +81,9 @@ namespace DevTxt.Smena
         }
     }
 
-    // Общие на все окна устройства: D3D11 (для WGC) и D3D9Ex (для D3DImage). Создаются один раз, лениво.
+    // Общие на все окна устройства: D3D11 (для WGC) и D3D9Ex (для D3DImage). Создаются лениво; не завелись — новая попытка
+    // не раньше чем через CaptureMath.GpuRetryS и только между показами (Capture.Retry), потеряны (сброс драйвера, TDR, RDP) —
+    // заводятся заново тоже между показами (Capture.Recover).
     static class Gpu
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -106,16 +126,20 @@ namespace DevTxt.Smena
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreateTexture9Fn(IntPtr self, uint w, uint h, uint levels, uint usage, int format, int pool, out IntPtr tex, ref IntPtr shared);
         // IDirect3DTexture9::GetSurfaceLevel
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int SurfaceLevelFn(IntPtr self, uint level, out IntPtr surface);
+        // IDirect3DDevice9Ex::CheckDeviceState
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CheckStateFn(IntPtr self, IntPtr window);
 
         public const uint FormatBgra = 87;   // DXGI_FORMAT_B8G8R8A8_UNORM
         static readonly Guid IidDxgiDevice = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
         static readonly Guid IidDxgiResource = new Guid("035f3ab4-482e-4e50-b41f-8a7f8bd8960b");
 
         static bool tried;
+        static readonly System.Diagnostics.Stopwatch since = new System.Diagnostics.Stopwatch();   // с прошлой попытки завести устройства
         public static IntPtr Device, Context, D9;     // ID3D11Device, ID3D11DeviceContext, IDirect3DDevice9Ex
         public static IDirect3DDevice Winrt;          // то же устройство D3D11 в обёртке WinRT — для пула кадров
         public static string Problem = "";            // почему не завелось, если не завелось
         public static string Problem9 = "";           // почему не завёлся D3D9Ex (тогда только запасной путь)
+        public static bool Lost;                      // захват заметил потерю видеокарты (LiveWindow.Pull); сбросит Capture.Recover
 
         public static CreateTexture2DFn CreateTexture2D;
         public static MapFn Map;
@@ -127,9 +151,41 @@ namespace DevTxt.Smena
         {
             get
             {
-                if (!tried) { tried = true; try { Start(); } catch (Exception e) { Problem = "видеокарта: " + e.Message; Device = IntPtr.Zero; } }
+                // Заводятся на первый вопрос и на первый после Reset. Не завелись — сами больше не пробуют: Ready спрашивают
+                // и на Alt+Tab, а там видеокарту не ждут. Новую попытку между показами даёт Retry
+                if (!tried)
+                {
+                    tried = true;
+                    since.Restart();
+                    try { Start(); } catch (Exception e) { Problem = "видеокарта: " + e.Message; Device = IntPtr.Zero; }
+                }
                 return Device != IntPtr.Zero && Winrt != null;
             }
+        }
+
+        // Не завелись, и с прошлой попытки прошло CaptureMath.GpuRetryS (при входе в Windows видеокарта бывает не готова):
+        // остатки освобождает Reset, следующий Ready пробует снова. Захватов в это время нет — без устройств они не
+        // открываются. true — попытка будет.
+        public static bool Retry()
+        {
+            if (!tried || !CaptureMath.TryGpu(tried, Device != IntPtr.Zero, since.Elapsed.TotalSeconds)) return false;
+            Reset();
+            return true;
+        }
+
+        // Забыть устройства: потерянные сами не оживают, следующий Ready заводит новые. Звать в потоке окна и только между
+        // показами (Capture.Recover, Capture.Retry): захваты, текстуры и картинки D3DImage на прежних устройствах к этому
+        // времени закрыты.
+        public static void Reset()
+        {
+            CreateTexture2D = null; Map = null; Unmap = null; CopyRegion = null; Flush = null;   // привязаны к таблицам прежних устройств
+            if (Winrt != null) { try { Marshal.ReleaseComObject(Winrt); } catch { } Winrt = null; }
+            Com.Release(ref D9);
+            Com.Release(ref Context);
+            Com.Release(ref Device);
+            Problem = ""; Problem9 = "";
+            Lost = false;
+            tried = false;
         }
 
         static void Start()
@@ -179,6 +235,17 @@ namespace DevTxt.Smena
         {
             if (Device == IntPtr.Zero) return false;
             try { return Com.Fn<RemovedFn>(Device, 39)(Device) == 0; } catch { return false; }
+        }
+
+        // Устройства заведены, но годятся только на выброс: D3D11 удалено (Alive), захват заметил потерю (Lost)
+        // или D3D9Ex удалён либо завис (CaptureMath.Lost9). Устройств нет — false: заводит их Ready.
+        public static bool Broken()
+        {
+            if (Device == IntPtr.Zero) return false;
+            if (Lost || !Alive()) return true;
+            if (D9 == IntPtr.Zero) return false;
+            // Не ответил — не трогаем: без D3D9Ex картинки всё равно идут запасным путём
+            try { return CaptureMath.Lost9(Com.Fn<CheckStateFn>(D9, 128)(D9, GetDesktopWindow())); } catch { return false; }
         }
 
         public static IntPtr Texture(uint w, uint h, bool shared, bool staging)
@@ -255,6 +322,30 @@ namespace DevTxt.Smena
                 catch (Exception e) { return "нет Windows.Graphics.Capture: " + e.Message; }
                 return Gpu.Ready ? "" : Gpu.Problem;
             }
+        }
+
+        // Видеокарта потеряна (обновление или сброс драйвера, TDR, подключение по RDP): прежние устройства не оживают, и без
+        // этого живых картинок, фона и снимков свёрнутых окон не было бы до перезапуска. Всё, что держит прежние устройства,
+        // закрывается, устройства забываются; следующий Available заводит новые, а не завелись — объёмный вид уступает сетке.
+        // Звать в потоке окна и только между показами (Switcher.WarmGpu: в простое после показа, а перед показом — запасным
+        // путём, если потеря случилась между показами). true — устройства сброшены.
+        public static bool Recover()
+        {
+            if (!Gpu.Broken()) return false;
+            LiveWindow.CloseAll();
+            IconicShot.CloseAll();
+            LiveWindow.ForgetMonitors();
+            Gpu.Reset();
+            return true;
+        }
+
+        // Видеокарта не завелась (при входе в Windows бывает не готова): новая попытка, но не чаще раза в
+        // CaptureMath.GpuRetryS. Сам Available после неудачи устройств больше не заводит — Alt+Tab видеокарту не ждёт, а
+        // объёмный вид пока уступает сетке. Звать в потоке окна и только между показами (Switcher.MendGpu, в простое после
+        // показа). true — следующий Available попробует снова.
+        public static bool Retry()
+        {
+            try { return Gpu.Retry(); } catch { return false; }
         }
     }
 
@@ -554,7 +645,8 @@ namespace DevTxt.Smena
                 if (frame == null) { frame = pending; pending = null; }
                 else if (pending != null) { try { pending.Dispose(); } catch { } pending = null; }
                 if (frame == null) return false;
-                if (!Gpu.Alive()) { Kill("видеокарта потеряна"); return false; }
+                // Сбрасывать устройства здесь нельзя: другие карточки того же кадра ещё держат их текстуры. Сбросит Capture.Recover между показами
+                if (!Gpu.Alive()) { Gpu.Lost = true; Kill("видеокарта потеряна"); return false; }
 
                 var content = frame.ContentSize;
                 int w, h;

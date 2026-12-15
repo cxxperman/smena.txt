@@ -25,7 +25,8 @@ namespace DevTxt.Smena
         struct SIZE { public int W, H; }
         [StructLayout(LayoutKind.Sequential)]
         struct MONITORINFO { public int Size; public RECT Monitor, Work; public uint Flags; }
-        [StructLayout(LayoutKind.Sequential)]
+        // DWM_THUMBNAIL_PROPERTIES: в dwmapi.h упакована по байту (pshpack1) — fVisible сразу за opacity, без выравнивания
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
         struct THUMBPROPS { public uint Flags; public RECT Dest, Source; public byte Opacity; public bool Visible, ClientOnly; }
         [StructLayout(LayoutKind.Sequential)]
         struct KEYBDINPUT { public ushort Vk, Scan; public uint Flags, Time; public IntPtr Extra; }
@@ -87,8 +88,23 @@ namespace DevTxt.Smena
         [ComImport, Guid("aa509086-5ca9-4c25-8f95-589d3c07b48a")]
         class VirtualDesktopManager { }
 
+        // Свойства окна для оболочки: AppUserModelID приложения, по нему панель задач собирает его окна вместе
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPropertyStore
+        {
+            [PreserveSig] int GetCount(out uint count);
+            [PreserveSig] int GetAt(uint index, out PROPERTYKEY key);
+            [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct PROPERTYKEY { public Guid Fmtid; public uint Pid; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct PROPVARIANT { public ushort Vt, R1, R2, R3; public IntPtr Value, More; }
+        [DllImport("shell32.dll")] static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT value);
+
         const int GWL_STYLE = -16, GWL_EXSTYLE = -20, GCLP_HICON = -14;
-        const long WS_CAPTION = 0x00C00000, WS_MAXIMIZE = 0x01000000, WS_THICKFRAME = 0x00040000;
+        const long WS_CAPTION = 0x00C00000, WS_MAXIMIZE = 0x01000000, WS_THICKFRAME = 0x00040000, WS_EX_TOPMOST = 0x00000008;
         const uint GW_OWNER = 4, WM_SYSCOMMAND = 0x0112;
         const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
         const int SW_RESTORE = 9, DWMWA_FRAME = 9, DWMWA_CLOAK = 13, DWMWA_CLOAKED = 14, CLOAKED_SHELL = 2, SC_CLOSE = 0xF060;
@@ -103,8 +119,8 @@ namespace DevTxt.Smena
         static IVirtualDesktopManager desktops;
         static bool desktopsFailed;
 
-        // Какими окнами пользовались недавно; пополняется в Watch, когда впереди оказывается новое окно
-        public static readonly Recent Used = new Recent();
+        // Какими окнами пользовались недавно; пополняется в Watch, когда впереди оказывается новое окно. Закрытые забываются
+        public static readonly Recent Used = new Recent { Alive = IsWindow };
 
         // Окно и его владельцы по порядку: диалог, окно, которое его открыло, и так далее
         static List<IntPtr> OwnerChain(IntPtr hwnd)
@@ -170,6 +186,30 @@ namespace DevTxt.Smena
             return inner;
         }
 
+        // AppUserModelID окна (у рамки приложения из Магазина — самого приложения, и у свёрнутой тоже); null — нет.
+        // Свойство читается у окна, процесс не открывается.
+        static string AppId(IntPtr hwnd)
+        {
+            if (Aside.On) return null;   // в стороне чужие окна не расспрашиваем
+            IPropertyStore store = null;
+            try
+            {
+                Guid iid = typeof(IPropertyStore).GUID;
+                if (SHGetPropertyStoreForWindow(hwnd, ref iid, out store) != 0 || store == null) return null;
+                var key = new PROPERTYKEY { Fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Pid = 5 };   // PKEY_AppUserModel_ID
+                PROPVARIANT v;
+                if (store.GetValue(ref key, out v) != 0) return null;
+                try
+                {
+                    string id = v.Vt == 31 && v.Value != IntPtr.Zero ? Marshal.PtrToStringUni(v.Value) : null;   // VT_LPWSTR
+                    return string.IsNullOrEmpty(id) ? null : id;
+                }
+                finally { PropVariantClear(ref v); }
+            }
+            catch { return null; }
+            finally { if (store != null) { try { Marshal.ReleaseComObject(store); } catch { } } }
+        }
+
         static bool OnOtherDesktop(IntPtr hwnd)
         {
             if (desktopsFailed) return false;
@@ -205,8 +245,7 @@ namespace DevTxt.Smena
                     if (w.Cloaked != 0 && desktops && (w.Cloaked & CLOAKED_SHELL) != 0 && w.Title.Length > 0 && w.Pid != Self)
                     {
                         w.OtherDesktop = OnOtherDesktop(hwnd);
-                        // Рамка без приложения внутри — след закрытого или спящего приложения из Магазина, а не окно
-                        if (w.OtherDesktop && Class(hwnd) == FrameClass) w.Ghost = InnerPath(hwnd, w.Pid) == null;
+                        if (GhostCandidate(w.OtherDesktop, w.Minimized, Class(hwnd) == FrameClass)) w.Ghost = InnerPath(hwnd, w.Pid) == null;
                     }
                     list.Add(w);
                 }
@@ -214,6 +253,13 @@ namespace DevTxt.Smena
                 return true;
             }, IntPtr.Zero);
             return list;
+        }
+
+        // Проверять ли, не пустая ли это рамка. Рамка без приложения внутри — след закрытого или спящего приложения
+        // из Магазина, а не окно. Свёрнутая рамка пуста всегда (приложение вернётся в неё при разворачивании) — она окно.
+        public static bool GhostCandidate(bool otherDesktop, bool minimized, bool frame)
+        {
+            return otherDesktop && !minimized && frame;
         }
 
         // Окна для переключателя: отобраны, с путём к программе, от недавнего к давнему; окно, в котором человек сейчас, —
@@ -249,6 +295,10 @@ namespace DevTxt.Smena
             return list;
         }
 
+        // Путь к программе приложения из Магазина по ключу его окон (FrameKey с AppUserModelID): у свёрнутой рамки
+        // приложения внутри нет — для значка берётся путь, увиденный раньше у любого окна этого приложения
+        static readonly Dictionary<string, string> appPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
         // Чьё окно: путь к файлу программы (OpenProcess), у приложения из Магазина — того, что внутри рамки
         static Known Resolve(IntPtr hwnd, uint pid, string title)
         {
@@ -257,11 +307,30 @@ namespace DevTxt.Smena
             if (k.Frame)
             {
                 string inner = InnerPath(hwnd, pid);
-                if (inner != null) k.Path = inner;
-                else k.Key = "frame|" + title.ToLowerInvariant();   // свёрнуто: приложения внутри нет, узнаём по заголовку
+                k.Key = FrameKey(AppId(hwnd), inner, title);
+                if (k.Key.StartsWith("app|"))
+                {
+                    lock (appPaths)
+                    {
+                        if (inner != null) appPaths[k.Key] = inner;
+                        else appPaths.TryGetValue(k.Key, out inner);
+                    }
+                    k.Path = inner;   // не видели ни разу — пути нет, значок берётся у самого окна
+                }
+                else if (inner != null) k.Path = inner;
             }
             if (k.Key == null) k.Key = k.Path != null ? k.Path.ToLowerInvariant() : "pid|" + pid;
             return k;
+        }
+
+        // Ключ окна-рамки приложения из Магазина: AppUserModelID приложения — он один у свёрнутых и развёрнутых окон.
+        // Берётся только ID пакета («Пакет!Приложение»): у каждой рамки он свой, приложения внутри неё.
+        // Без него — путь к программе внутри, а у свёрнутой рамки, где приложения нет, — заголовок.
+        public static string FrameKey(string app, string inner, string title)
+        {
+            if (!string.IsNullOrEmpty(app) && app.IndexOf('!') > 0) return "app|" + app.ToLowerInvariant();
+            if (inner != null) return inner.ToLowerInvariant();
+            return "frame|" + (title ?? "").ToLowerInvariant();
         }
 
         // Окно игры: только имя процесса из снимка, без пути
@@ -327,11 +396,19 @@ namespace DevTxt.Smena
         public static RECT ActiveMonitor()
         {
             IntPtr fg = GetForegroundWindow(), mon;
-            if (fg != IntPtr.Zero) mon = MonitorFromWindow(fg, 1);
-            else { POINT p; GetCursorPos(out p); mon = MonitorFromPoint(p, 1); }
+            bool visible = fg != IntPtr.Zero && IsWindowVisible(fg);
+            if (!ByCursor(fg, visible, visible ? Class(fg) : "")) mon = MonitorFromWindow(fg, 2);   // MONITOR_DEFAULTTONEAREST
+            else { POINT p; GetCursorPos(out p); mon = MonitorFromPoint(p, 2); }
             var info = new MONITORINFO { Size = Marshal.SizeOf(typeof(MONITORINFO)) };
             if (GetMonitorInfo(mon, ref info)) return info.Monitor;
             return new RECT { Right = (int)SystemParameters.PrimaryScreenWidth, Bottom = (int)SystemParameters.PrimaryScreenHeight };
+        }
+
+        // Монитор — по курсору, а не по окну впереди: окна нет, оно не видно или это рабочий стол (Progman, WorkerW —
+        // их окно накрывает все мониторы, и Windows назвала бы самый большой или основной). У панели задач свой монитор.
+        public static bool ByCursor(IntPtr fg, bool visible, string cls)
+        {
+            return fg == IntPtr.Zero || !visible || cls == "Progman" || cls == "WorkerW";
         }
 
         // Впереди окно ровно на весь свой монитор, без заголовка и рамки, не развёрнутое (игра, видео)?
@@ -430,6 +507,7 @@ namespace DevTxt.Smena
         }
 
         static bool watchWanted;
+        static bool watchGap;   // слежение снималось: что Windows за это время делала с окнами, мы не видели
         static readonly List<IntPtr> watchHooks = new List<IntPtr>();
         [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hook);
 
@@ -437,6 +515,7 @@ namespace DevTxt.Smena
         public static bool Watching { get { return watchHooks.Count > 0; } }
 
         // Поставить слежение (если его просили через Watch и smena.txt не в стороне). В потоке окна.
+        // После перерыва порядок «от недавнего к давнему» сначала догоняет пропущенное (Resync).
         public static void Rewatch()
         {
             if (!watchWanted || watchProc == null || watchHooks.Count > 0 || Aside.On) return;
@@ -445,6 +524,11 @@ namespace DevTxt.Smena
             {
                 IntPtr h = SetWinEventHook(r[0], r[1], IntPtr.Zero, watchProc, 0, 0, 2);   // WINEVENT_OUTOFCONTEXT | SKIPOWNPROCESS
                 if (h != IntPtr.Zero) watchHooks.Add(h);
+            }
+            if (watchGap)
+            {
+                watchGap = false;
+                try { Resync(Used, Enumerate(false), Self); } catch { }
             }
             Seen(GetForegroundWindow());
         }
@@ -456,16 +540,50 @@ namespace DevTxt.Smena
             Calls.Add(ref Calls.WatchOff);
             foreach (IntPtr h in watchHooks) { try { UnhookWinEvent(h); } catch { } }
             watchHooks.Clear();
+            watchGap = true;
         }
+
+        // После перерыва в слежении (smena.txt была в стороне) порядок used догоняет то, что было без нас. Свёрнутые за это
+        // время окна забываются, как при слежении. Окно, выведенное вперёд, Windows кладёт наверх, поэтому сверху в её
+        // порядке берутся окна до последнего, что стоит не на своём прежнем месте, и встают в начало в том же порядке.
+        // Окна «поверх всех» не трогаются: в порядке Windows они первые всегда. zorder — все окна сверху вниз (Enumerate).
+        public static void Resync(Recent used, List<RawWin> zorder, uint self)
+        {
+            foreach (RawWin w in zorder) if (w.Minimized) used.Forget(w.Hwnd);
+            var z = new List<WinItem>();
+            foreach (RawWin w in Logic.Filter(zorder, self, false))
+                if (!w.Minimized && (w.ExStyle & WS_EX_TOPMOST) == 0) z.Add(new WinItem { Hwnd = w.Hwnd });
+            var before = new List<WinItem>(z);
+            used.Sort(before);   // те же окна в прежнем порядке «от недавнего к давнему»
+            int top = 0;
+            while (top < z.Count && !Agree(z, before, top)) top++;
+            for (int i = top - 1; i >= 0; i--) used.Touch(z[i].Hwnd);
+        }
+
+        // Окна ниже первых top в порядке Windows идут так же, как в прежнем порядке без этих top
+        static bool Agree(List<WinItem> z, List<WinItem> before, int top)
+        {
+            List<WinItem> head = z.GetRange(0, top);
+            List<WinItem> rest = before.FindAll(delegate(WinItem w) { return !head.Contains(w); });
+            for (int i = top; i < z.Count; i++) if (rest[i - top] != z[i]) return false;
+            return true;
+        }
+
+        static int selfElevated = -1;   // сама smena.txt с повышенными правами: 1 — да, 0 — нет, -1 — ещё не спрашивали
 
         // Окно программы, запущенной от администратора. Пока такое окно впереди, Windows не показывает обычным
         // программам нажатия клавиш — и Alt+Tab там всегда системный. Не смогли спросить — значит, права выше наших.
+        // Сама smena.txt с повышенными правами — такого окна для неё нет (Logic.HidesKeys): при выключенном контроле учётных
+        // записей права администратора у всех программ, и даже окно Explorer иначе считалось бы окном администратора
         public static bool Elevated(IntPtr hwnd)
         {
             uint pid;
             if (hwnd == IntPtr.Zero || GetWindowThreadProcessId(hwnd, out pid) == 0 || pid == 0) return false;
             // В стороне и у игры права не спрашиваем: это открыло бы её процесс
             if (Aside.On || IsGame(hwnd)) return false;
+            // Права процесса за его жизнь не меняются — свои спрашиваются один раз; с ними чужой процесс не открывается
+            if (selfElevated < 0) selfElevated = Bridge.SelfElevated() ? 1 : 0;
+            if (!Logic.HidesKeys(true, selfElevated == 1)) return false;
             Calls.Add(ref Calls.OpenProcess);
             IntPtr p = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
             if (p == IntPtr.Zero) return true;
@@ -631,21 +749,23 @@ namespace DevTxt.Smena
 
         // Просит окно закрыться — так же, как крестик в заголовке: программа может переспросить про несохранённое.
         // Если окно ждёт ответа в своём диалоге, просьба уходит диалогу.
-        public static void Close(IntPtr hwnd)
+        // false — просьба не ушла (окно программы с правами администратора: Windows не пропускает её от нас), окно открыто
+        public static bool Close(IntPtr hwnd)
         {
             try
             {
-                if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return;
+                if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return true;   // окна уже нет
                 IntPtr to = hwnd;
                 if (!IsWindowEnabled(hwnd))
                 {
                     IntPtr popup = GetLastActivePopup(hwnd);
                     if (popup != IntPtr.Zero && IsWindow(popup) && IsWindowVisible(popup)) to = popup;
                 }
-                PostMessage(to, WM_SYSCOMMAND, new IntPtr(SC_CLOSE), IntPtr.Zero);
+                if (!PostMessage(to, WM_SYSCOMMAND, new IntPtr(SC_CLOSE), IntPtr.Zero)) return false;
                 Used.Forget(hwnd);
             }
             catch { }
+            return true;
         }
 
         // ───────── Живые превью ─────────
@@ -713,26 +833,33 @@ namespace DevTxt.Smena
             ThreadPool.QueueUserWorkItem(delegate
             {
                 ImageSource img = null;
-                try { img = Load(path, hwnd); } catch { }
+                bool failed = true;
+                try { img = Load(path, hwnd, out failed); } catch { }
                 lock (icons)
                 {
                     loading.Remove(key);
-                    if (img != null || path != null) icons[key] = img;   // значок, взятый у самого окна, запоминаем только удачный
+                    // Значок, взятый у самого окна, запоминаем только удачный; «значка нет» после сбоя — тоже нет:
+                    // при следующем показе он добывается снова
+                    if (img != null || (path != null && !failed)) icons[key] = img;
                 }
                 if (img != null && ui != null && ready != null) ui.BeginInvoke(new Action(delegate { ready(w, img); }));
             });
             return null;
         }
 
-        static ImageSource Load(string path, IntPtr hwnd)
+        // По порядку: картинка приложения из Магазина, значок файла программы, значок самого окна. Источник, который упал
+        // (картинка не читается, нет прав на папку), не мешает следующим; failed — такой был.
+        public static ImageSource Load(string path, IntPtr hwnd, out bool failed)
         {
+            failed = false;
             ImageSource img = null;
             if (path != null)
             {
-                img = StoreIcon(path);
-                if (img == null) img = FileIcon(path);
+                try { img = StoreIcon(path); } catch { failed = true; }
+                if (img == null) { try { img = FileIcon(path); } catch { failed = true; } }
             }
-            return img ?? WindowIcon(hwnd);
+            if (img == null) { try { img = WindowIcon(hwnd); } catch { failed = true; } }
+            return img;
         }
 
         static ImageSource FromHandle(IntPtr icon)

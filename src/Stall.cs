@@ -7,6 +7,7 @@
 //     снимает окно и с экрана, и из-под щелчков (--flipprobe --stall). SetWindowPos, ShowWindow, SetWindowRgn,
 //     SetWindowLong ждут поток-владелец, а ShowWindowAsync и SWP_ASYNCWINDOWPOS лишь встают в его очередь — не годятся;
 //   — переводит KeyMachine в «пропускать всё» (Pass): Alt+Tab снова достаётся Windows;
+//   — убирает окно-приёмник для мода Windhawk (Bridge.Suspend): мод тоже оставляет системный Alt+Tab;
 //   — пишет строку в журнал и в трассу (Marks.Stall).
 // Курсор мыши программа не прячет и не меняет нигде, поэтому возвращать его не нужно.
 // Поток окна очнулся — первым делом получает ответ сторожа и сбрасывает показ (Recovered: Switcher.Recover).
@@ -47,10 +48,13 @@ namespace DevTxt.Smena
 
         static double Now { get { return clock.Elapsed.TotalMilliseconds; } }
 
-        public StallGuard(Dispatcher dispatcher)
+        public StallGuard(Dispatcher dispatcher) : this(dispatcher, true) { }
+
+        // run = false — без своего потока: --selftest ведёт сторожа сам, со своими часами (Step, Answer, Trip)
+        internal StallGuard(Dispatcher dispatcher, bool run)
         {
             ui = dispatcher;
-            new Thread(Loop) { IsBackground = true, Name = "smena stall guard", Priority = ThreadPriority.AboveNormal }.Start();
+            if (run) new Thread(Loop) { IsBackground = true, Name = "smena stall guard", Priority = ThreadPriority.AboveNormal }.Start();
         }
 
         // Окно, которое прятать при срабатывании
@@ -81,7 +85,7 @@ namespace DevTxt.Smena
                 bool ask;
                 StallStep step;
                 double silent;
-                lock (gate) { double now = Now; step = watch.Tick(now, out ask); silent = watch.Silent(now); }
+                lock (gate) step = Step(Now, out ask, out silent);   // часы читаются под замком, вместе с проверкой
                 try
                 {
                     if (ask) ui.BeginInvoke(DispatcherPriority.Send, new Action(Answer));
@@ -92,38 +96,68 @@ namespace DevTxt.Smena
             }
         }
 
+        // Одна проверка в момент now. Срабатывание решается и вступает в силу под одним замком: признак down,
+        // Machine.Pass и Bridge.Suspend — здесь же, а не потом в Trip. Ответ потока окна (Answer) берёт тот же замок и
+        // потому застаёт срабатывание только целиком — и целиком его отменяет. Иначе ответ мог проскочить между решением
+        // и Trip, и опоздавший Trip оставил бы клавиши мимо smena.txt, а окна переключателя спрятанными до перезапуска.
+        internal StallStep Step(double now, out bool ask, out double silent)
+        {
+            lock (gate)
+            {
+                StallStep step = watch.Tick(now, out ask);
+                silent = watch.Silent(now);
+                if (step == StallStep.Trip)
+                {
+                    down = true;
+                    KeyMachine m = Machine;
+                    if (m != null) m.Pass();
+                    // Окна-приёмника для мода нет, пока поток окна не очнётся (Switcher.Recover): мод оставляет системный Alt+Tab
+                    Bridge.Suspend();
+                }
+                return step;
+            }
+        }
+
         // Ответ потока окна (в потоке окна)
-        void Answer()
+        internal void Answer()
         {
             bool was;
             double silent;
-            lock (gate) { silent = watch.Silent(Now); was = watch.Answer(); }
+            lock (gate)
+            {
+                silent = watch.Silent(Now);
+                was = watch.Answer();
+                if (was) down = false;   // под тем же замком, что Step и Trip: опоздавший Trip видит, что срабатывание отменено
+            }
             if (was)
             {
                 string note = "поток окна очнулся через " + Math.Round(silent) + " мс; показ сброшен";
                 Marks.Stall(note);
                 Journal.Write("Сторож: " + note);
                 try { if (Recovered != null) Recovered(silent); } catch { }
-                down = false;
             }
             bool busy = true;
             try { busy = Busy == null || Busy(); } catch { }
             if (!busy) lock (gate) if (!watch.Tripped) watch.Disarm();
         }
 
-        // В потоке сторожа: поток окна молчит дольше TripMs
-        void Trip(double silent)
+        // В потоке сторожа: поток окна молчит дольше TripMs. Клавиши уже идут мимо нас (Step); здесь — остальное.
+        // Окна прячутся под замком и только если срабатывание ещё в силе: поток окна мог успеть ответить (Answer) — тогда
+        // он уже всё сбросил (Recover) и, может быть, открыл следующий показ, который прятать нельзя. DWM прячет окно,
+        // не дожидаясь его потока, поэтому замок держится недолго. true — окна спрятаны
+        internal bool Trip(double silent)
         {
-            down = true;
+            lock (gate)
+            {
+                if (!watch.Tripped) return false;
+                foreach (IntPtr h in windows) Win.Cloak(h, true);
+            }
             TripAfter = (int)Math.Round(silent);
             Trips++;
-            IntPtr[] list;
-            lock (gate) list = windows.ToArray();
-            foreach (IntPtr h in list) Win.Cloak(h, true);
-            if (Machine != null) Machine.Pass();
             string note = "поток окна не отвечает " + TripAfter + " мс: окна переключателя спрятаны, клавиши идут мимо smena.txt";
             Marks.Stall(note);
             Journal.Write("Сторож: " + note);
+            return true;
         }
 
         // В потоке сторожа: поток окна молчит дольше KillMs
